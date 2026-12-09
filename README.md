@@ -84,21 +84,31 @@ docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
   ideogram-serve-fast
 ```
 
-In another terminal:
+In another terminal, call it the way you call [Ideogram's API](https://developer.ideogram.ai/api-reference/images/generate/ideogram-4-6):
 
 ```sh
-curl -s http://127.0.0.1:8080/generate -H 'Content-Type: application/json' -d '{
-  "prompt": "A vintage travel poster of a lighthouse at sunset with the words \"COASTAL DREAMS\" in bold letters",
-  "width": 1024, "height": 1024, "seed": 1
-}' -o poster.png
+curl -s http://127.0.0.1:8080/v2/image/generate/ideogram-4-6 \
+  -F 'prompt=A vintage travel poster of a lighthouse at sunset with the words "COASTAL DREAMS" in bold letters' \
+  -F size=1024x1024 -F seed=1
 ```
 
-Edit a picture:
+```json
+{"generation_kind": "sampling", "generation_id": "-yAw7YrqlTchij2hT2ZZYQ", "seed": 1, "data": [{"prompt": "A vintage travel poster…",
+ "resolution": "1024x1024", "is_image_safe": true, "seed": 1, "url": "http://127.0.0.1:8080/v2/images/QO70FbBbrD-78Ldg0SU9Tg.png"}]}
+```
+
+Edit a picture. Add `-F mask=@mask.png` to change only its black area:
 
 ```sh
-printf '{"prompt": "Make it night time, with a full moon over the trees", "images": ["%s"]}' \
-  "$(base64 < photo.png | tr -d '\n')" > edit.json
-curl -s http://127.0.0.1:8080/generate -H 'Content-Type: application/json' --data-binary @edit.json -o night.png
+curl -s http://127.0.0.1:8080/v2/image/generate/ideogram-4-6 \
+  -F 'prompt=Make it night time, with a full moon over the trees' -F images=@photo.png
+```
+
+Or get the file directly:
+
+```sh
+curl -s http://127.0.0.1:8080/generate -H 'Content-Type: application/json' \
+  -d '{"prompt": "A watercolor fox asleep under a snowy pine", "seed": 1}' -o fox.png
 ```
 
 Or skip the server and write a file:
@@ -110,21 +120,37 @@ docker run --rm --gpus all -v "$PWD/models/ideogram-4.6-dev:/models/ideogram-4.6
 
 ## API
 
+The main endpoint follows Ideogram's hosted API for 4.6: same path, fields, response and `Api-Key` header. Existing
+clients only change the base URL.
+
 | Endpoint | Description |
 | --- | --- |
-| `POST /generate` | Generate or edit an image |
-| `GET /health` | Server status |
+| `POST /v2/image/generate/ideogram-4-6` | Generate or edit images. Multipart form, or JSON with base64 images. |
+| `GET /v2/generations/{generation_id}` | Status and result of an `async` request. |
+| `GET /v2/images/{id}` | The files the `url` fields point to. The newest 512 MiB stay in memory. |
+| `POST /generate` | JSON in, the image file out. |
+| `GET /health` | Status and active settings. |
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `prompt` | required | Text, or an Ideogram JSON caption. |
-| `width`, `height` | `1024`, or the first reference's size | Multiples of 16. Sides 256 to 8192, at most 4096×4096 pixels, aspect up to 6:1. |
-| `seed` | `0` | Same seed, same image. |
-| `steps` | `12` | Sampling steps, 1 to 100. |
-| `images` | none | Reference images as base64 PNG, JPEG or WebP, plain or as data URLs. |
-| `snapback` | `true` | Restore the pixels an edit did not change from the first reference. |
-| `format` | `png` | `png`, `jpeg` or `webp`. |
-| `response` | `image` | `image` returns the file with an `X-Generation-Ms` header. `json` returns it as base64 with timings. |
+| `prompt` | required | Text or an Ideogram JSON caption. With images, the edit instruction. |
+| `images` | none | Up to 5 PNG, JPEG or WebP files, 25 MB each. The first one is edited; the rest are references. |
+| `mask` | none | Black where the first image may change, white where it stays. Same size as the first image. |
+| `size` | `auto` | `WIDTHxHEIGHT` in multiples of 32, `auto_2k`, `auto_4k` or `source`. `auto` is 1024×1024, or the first image's size up to 2048×2048. |
+| `seed` | random | Image *i* uses `seed + i`. |
+| `num_images` | `1` | 1 to 8. The prompt and images are encoded once for all of them. |
+| `quality` | `medium` | Sampling steps: `very_low` 6, `low` 8, `medium` 12, `high` 20. |
+| `async` | `false` | Return the `generation_id` at once and poll `GET /v2/generations/{generation_id}`. |
+| `magic_prompt` | `auto` | `auto` and `off` use the prompt as written. `on` is not available yet. |
+| `background` | `auto` | `auto` or `opaque`. The model draws no transparency. |
+| `steps`, `format`, `snapback` | `12`, `png`, `true` | Extensions: exact step count, `png`, `jpeg` or `webp`, and restoring pixels an edit did not change. |
+
+`?dry_run=true` validates a request without running it. `webhook_url` and `enable_copyright_detection` are not
+supported. Past `--max-queue` waiting requests, the server answers 429 with `reject_reason: inflight_limit`.
+The mask is applied to the output: the model does not see it yet, so a change can stop sharply at its edge.
+
+`POST /generate` takes JSON with `prompt`, `width` and `height` (multiples of 16), `seed` (`0`), `steps`, `images`
+(base64), `snapback` and `format`. Add `"response": "json"` to get the image as base64 with timings.
 
 The server runs one request at a time and queues the rest.
 
@@ -139,6 +165,10 @@ Pass a command and flags after the Docker image name. The default command is `se
 | `--text` | `bf16` | Text encoder weights, `bf16` or `fp8`. |
 | `--device` | `0` | GPU index. |
 | `--listen` | `0.0.0.0:8080` | Address for `serve`. |
+| `--api-key` | none | Require this `Api-Key` header. Also read from `IDEOGRAM_API_KEY`. |
+| `--public-url` | the request's host | Base of the returned image URLs, for servers behind a proxy. |
+| `--max-queue` | `16` | Requests waiting or running before 429. |
+| `--keep-images-mib` | `512` | Memory for the generated images behind the `url` fields. |
 | `--model` | `/models/ideogram-4.6-dev` | Checkpoint directory. |
 
 Other commands: `generate`, `bench` (timings and memory as JSON lines), `selftest` (kernel checks, no model needed) and

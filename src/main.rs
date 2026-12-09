@@ -21,10 +21,15 @@ const USAGE: &str = "usage: ideogram-serve <command> [options]
 
 commands:
   generate  --prompt TEXT [--width 1024 --height 1024 --seed 0 --steps 12] --out FILE.png
+            [--num-images N  seeds seed, seed + 1, ...: FILE.png, FILE-1.png, ...]
             [--ref A.png,B.png  reference images to edit; size defaults to the first one's]
             [--snapback true|false  restore unchanged pixels of the first reference]
   bench     --prompt TEXT | --prompts FILE [--sizes 1024x1024,512x512 --runs 2 --seed 0] [--log FILE.jsonl --out-dir DIR]
-  serve     [--listen 0.0.0.0:8080]
+  serve     [--listen 0.0.0.0:8080]  the Ideogram 4.6 API: POST /v2/image/generate/ideogram-4-6
+            [--api-key KEY  require this Api-Key header (or set IDEOGRAM_API_KEY)]
+            [--public-url URL  base of returned image URLs (default: from the request's Host)]
+            [--max-queue 16  requests waiting or running before 429]
+            [--keep-images-mib 512  generated images kept for their URLs]
   compare   --a A.png --b B.png  (PSNR and pixel differences)
   montage   --in A.png,B.png [--height 768] --out FILE.jpg  (side by side for review)
   selftest  (kernel checks against CPU references; needs no model)
@@ -94,28 +99,42 @@ fn run() -> Result<(), String> {
                 height: get(&o, "height", size)?,
                 seed: get(&o, "seed", 0)?,
                 steps: get(&o, "steps", 12)?,
+                num_images: get(&o, "num-images", 1)?,
                 refs,
+                mask: None,
                 snapback: get(&o, "snapback", true)?,
             };
-            let img = engine.generate(&req, |_, _| {})?;
             let out = PathBuf::from(o.get("out").map_or("out.png", |s| s.as_str()));
-            save_png(&out, &img.rgb, img.width, img.height)?;
-            let t = &img.timings;
-            eprintln!(
-                "{}: {} tokens, text {:.0} ms, prep {:.0} ms, steps {:.0} ms, decode {:.0} ms, total {:.0} ms, \
-                 peak buffers {:.0} MiB",
-                out.display(), t.tokens, t.text_ms, t.prep_ms, t.steps_ms, t.decode_ms, t.total_ms,
-                t.peak_buffers as f64 / 1048576.0
-            );
+            for (i, img) in engine.generate(&req, |_, _| {})?.iter().enumerate() {
+                // More than one image: FILE.png, FILE-1.png, FILE-2.png, ...
+                let path = match i {
+                    0 => out.clone(),
+                    _ => out.with_file_name(format!("{}-{i}.png", out.file_stem().unwrap_or_default().to_string_lossy())),
+                };
+                save_png(&path, &img.rgb, img.width, img.height)?;
+                let t = &img.timings;
+                eprintln!(
+                    "{} (seed {}): {} tokens, text {:.0} ms, prep {:.0} ms, steps {:.0} ms, decode {:.0} ms, \
+                     total {:.0} ms, peak buffers {:.0} MiB",
+                    path.display(), img.seed, t.tokens, t.text_ms, t.prep_ms, t.steps_ms, t.decode_ms, t.total_ms,
+                    t.peak_buffers as f64 / 1048576.0
+                );
+            }
             Ok(())
         }
         "bench" => bench(&o),
         "compare" => compare(&o),
         "montage" => montage(&o),
         "serve" => {
-            let listen = o.get("listen").cloned().unwrap_or_else(|| "0.0.0.0:8080".into());
+            let cfg = http::Config {
+                listen: o.get("listen").cloned().unwrap_or_else(|| "0.0.0.0:8080".into()),
+                api_key: o.get("api-key").cloned().or_else(|| std::env::var("IDEOGRAM_API_KEY").ok()),
+                public_url: o.get("public-url").map(|u| u.trim_end_matches('/').to_string()),
+                max_queue: get(&o, "max-queue", 16)?,
+                keep_images_bytes: get::<usize>(&o, "keep-images-mib", 512)? << 20,
+            };
             let engine = Engine::load(options(&o)?)?;
-            http::serve(engine, &listen)
+            http::serve(engine, cfg)
         }
         "selftest" => selftest::run(get(&o, "device", 0)?),
         "kbench" => kbench::run(get(&o, "device", 0)?, get(&o, "tokens", 4135)?, get(&o, "reps", 10)?),
@@ -155,11 +174,13 @@ fn bench(o: &HashMap<String, String>) -> Result<(), String> {
                 height,
                 seed,
                 steps: get(o, "steps", 12)?,
+                num_images: 1,
                 refs: Vec::new(),
+                mask: None,
                 snapback: true,
             };
             let t0 = Instant::now();
-            let img = engine.generate(&req, |_, _| {})?;
+            let img = engine.generate(&req, |_, _| {})?.remove(0);
             let wall = t0.elapsed().as_secs_f64() * 1e3;
             let t = &img.timings;
             let line = serde_json::json!({
