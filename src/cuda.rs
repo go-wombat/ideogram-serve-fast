@@ -1,0 +1,289 @@
+//! CUDA runtime, cuBLASLt and kernel bindings, with owned device and pinned host buffers.
+#![allow(clippy::too_many_arguments)]
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+pub type Stream = *mut c_void;
+pub type Event = *mut c_void;
+pub type Lt = *mut c_void;
+type P = *const c_void;
+type M = *mut c_void;
+
+unsafe extern "C" {
+    fn cudaSetDevice(device: i32) -> i32;
+    fn cudaMalloc(p: *mut M, bytes: usize) -> i32;
+    fn cudaFree(p: M) -> i32;
+    fn cudaMallocAsync(p: *mut M, bytes: usize, stream: Stream) -> i32;
+    fn cudaFreeAsync(p: M, stream: Stream) -> i32;
+    fn cudaHostAlloc(p: *mut M, bytes: usize, flags: u32) -> i32;
+    fn cudaFreeHost(p: M) -> i32;
+    fn cudaMemcpyAsync(dst: M, src: P, bytes: usize, kind: i32, stream: Stream) -> i32;
+    fn cudaMemcpy2DAsync(dst: M, dpitch: usize, src: P, spitch: usize, width: usize, height: usize, kind: i32,
+                         stream: Stream) -> i32;
+    fn cudaMemsetAsync(dst: M, value: i32, bytes: usize, stream: Stream) -> i32;
+    fn cudaStreamCreateWithFlags(stream: *mut Stream, flags: u32) -> i32;
+    fn cudaStreamSynchronize(stream: Stream) -> i32;
+    fn cudaStreamWaitEvent(stream: Stream, event: Event, flags: u32) -> i32;
+    fn cudaEventCreateWithFlags(event: *mut Event, flags: u32) -> i32;
+    fn cudaEventRecord(event: Event, stream: Stream) -> i32;
+    fn cudaEventSynchronize(event: Event) -> i32;
+    fn cudaEventElapsedTime(ms: *mut f32, start: Event, end: Event) -> i32;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+    fn cudaGetErrorString(code: i32) -> *const std::ffi::c_char;
+    fn cudaDeviceSynchronize() -> i32;
+
+    pub fn ig_lt_create(handle: *mut Lt) -> i32;
+    pub fn ig_gemm_bf16(lt: Lt, m: i32, n: i32, k: i32, x: P, ldx: i32, w: P, ldw: i32, w_kn: i32, bias: P, y: M,
+                        ldy: i32, out_f32: i32, alpha: f32, beta: f32, work: M, bytes: usize, s: Stream) -> i32;
+    pub fn ig_gemm_fp8(m: i32, n: i32, k: i32, x: P, w: P, xs: *const f32, ws: *const f32, y: M, ldy: i32,
+                       scratch: M, bytes: usize, s: Stream) -> i32;
+    pub fn ig_rms_mod(rows: i32, width: i32, x: P, gain: P, modv: *const f32, eps: f32, out_b: M, out_q: M,
+                      scales: *mut f32, s: Stream) -> i32;
+    pub fn ig_quant_rows(rows: i32, width: i32, x: P, out_q: M, scales: *mut f32, s: Stream) -> i32;
+    pub fn ig_swiglu(rows: i32, f: i32, x: P, out_b: M, out_q: M, scales: *mut f32, s: Stream) -> i32;
+    pub fn ig_residual(rows: i32, width: i32, h: M, y: P, gain: P, gate: *const f32, eps: f32, s: Stream) -> i32;
+    pub fn ig_qk_norm_rope(n: i32, qkv: M, stride: i32, q_heads: i32, k_heads: i32, dim: i32, gq: P, gk: P,
+                           cs: *const f32, eps: f32, s: Stream) -> i32;
+    pub fn ig_layer_norm_mod(rows: i32, width: i32, x: P, modv: *const f32, out: M, s: Stream) -> i32;
+    pub fn ig_add2(rows: i32, width: i32, x: M, e1: P, e2: P, s: Stream) -> i32;
+    pub fn ig_euler(n: i64, z: *mut f32, v: P, dt: f32, zb: M, s: Stream) -> i32;
+    pub fn ig_f32_to_bf16(n: i64, x: *const f32, y: M, s: Stream) -> i32;
+    pub fn ig_tap_features(rows: i32, width: i32, h: P, features: M, taps: i32, tap: i32, s: Stream) -> i32;
+    pub fn ig_rms_wide(rows: i32, width: i32, x: P, gain: P, eps: f32, out: M, s: Stream) -> i32;
+    pub fn ig_quant_weight(rows: i32, k: i32, w: P, q: M, scales: *mut f32, s: Stream) -> i32;
+    pub fn ig_dequant_weight(rows: i32, k: i32, q: P, scales: *const f32, w: M, s: Stream) -> i32;
+    pub fn ig_attention_dit(qkv: P, out: M, n: i32, heads: i32, s: Stream) -> i32;
+    pub fn ig_attention_text(qkv: P, out: M, n: i32, q_heads: i32, kv_heads: i32, s: Stream) -> i32;
+    pub fn ig_conv2d(n: i32, h: i32, w: i32, c: i32, k: i32, r: i32, pad: i32, stride: i32, x: P, wt: P, cptr: P,
+                     c_is_bias: i32, y: M, work: M, bytes: usize, s: Stream) -> i32;
+    pub fn ig_group_norm(pixels: i64, c: i32, x: P, gamma: P, beta: P, silu: i32, eps: f32, part: *mut f32,
+                         stats: *mut f32, y: M, s: Stream) -> i32;
+    pub fn ig_upsample2(n: i32, h: i32, w: i32, c: i32, x: P, y: M, s: Stream) -> i32;
+    pub fn ig_pad_br(n: i32, h: i32, w: i32, c: i32, x: P, y: M, s: Stream) -> i32;
+    pub fn ig_add_bias(pixels: i64, c: i32, x: M, bias: P, s: Stream) -> i32;
+    pub fn ig_add_inplace(n: i64, x: M, y: P, s: Stream) -> i32;
+    pub fn ig_softmax_rows(rows: i32, n: i32, sc: *const f32, scale: f32, p: M, s: Stream) -> i32;
+    pub fn ig_rgb_in(pixels: i64, rgb: P, x: M, s: Stream) -> i32;
+    pub fn ig_rgb_out(pixels: i64, x: P, rgb: M, s: Stream) -> i32;
+    pub fn ig_unpatch(gh: i32, gw: i32, z: *const f32, shift: *const f32, scale: *const f32, lat: M, s: Stream)
+        -> i32;
+    pub fn ig_patch_ref(h: i32, w: i32, moments: P, shift: *const f32, scale: *const f32, tok: *mut f32, s: Stream)
+        -> i32;
+}
+
+pub type Result<T> = std::result::Result<T, String>;
+
+pub fn err(code: i32, what: &str) -> String {
+    if code > 0 && code < 1000 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(cudaGetErrorString(code)) };
+        format!("{what}: CUDA error {code} ({})", msg.to_string_lossy())
+    } else {
+        format!("{what}: status {code}")
+    }
+}
+
+/// Turn a status into a Result, naming the call.
+#[macro_export]
+macro_rules! ck {
+    ($e:expr) => {{
+        let code = unsafe { $e };
+        if code != 0 {
+            return Err($crate::cuda::err(code as i32, stringify!($e)));
+        }
+    }};
+}
+
+pub fn set_device(device: i32) -> Result<()> {
+    ck!(cudaSetDevice(device));
+    Ok(())
+}
+
+pub fn mem_info() -> (usize, usize) {
+    let (mut free, mut total) = (0, 0);
+    unsafe { cudaMemGetInfo(&mut free, &mut total) };
+    (free, total)
+}
+
+pub fn sync_device() -> Result<()> {
+    ck!(cudaDeviceSynchronize());
+    Ok(())
+}
+
+// Bytes of device memory held by engine buffers, and the most ever held.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+pub fn live_bytes() -> usize {
+    LIVE.load(Relaxed)
+}
+pub fn peak_bytes() -> usize {
+    PEAK.load(Relaxed)
+}
+pub fn reset_peak() {
+    PEAK.store(LIVE.load(Relaxed), Relaxed);
+}
+
+/// Owned device memory.
+pub struct Dev {
+    pub ptr: M,
+    pub bytes: usize,
+    stream: Option<Stream>,
+}
+unsafe impl Send for Dev {}
+unsafe impl Sync for Dev {}
+
+impl Dev {
+    pub fn new(bytes: usize) -> Result<Dev> {
+        let mut p = ptr::null_mut();
+        let bytes = bytes.max(256);
+        let code = unsafe { cudaMalloc(&mut p, bytes) };
+        if code != 0 {
+            return Err(format!("{} (allocating {} MiB)", err(code, "cudaMalloc"), bytes >> 20));
+        }
+        let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
+        PEAK.fetch_max(live, Relaxed);
+        Ok(Dev { ptr: p, bytes, stream: None })
+    }
+    /// Stream-ordered allocation, freed in stream order when dropped (no device synchronization).
+    pub fn temp(bytes: usize, s: Stream) -> Result<Dev> {
+        let mut p = ptr::null_mut();
+        let bytes = bytes.max(256);
+        let code = unsafe { cudaMallocAsync(&mut p, bytes, s) };
+        if code != 0 {
+            return Err(format!("{} (allocating {} MiB)", err(code, "cudaMallocAsync"), bytes >> 20));
+        }
+        let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
+        PEAK.fetch_max(live, Relaxed);
+        Ok(Dev { ptr: p, bytes, stream: Some(s) })
+    }
+    pub fn from_host(data: &[u8], s: Stream) -> Result<Dev> {
+        let d = Dev::new(data.len())?;
+        d.upload(data, s)?;
+        Ok(d)
+    }
+    pub fn upload(&self, data: &[u8], s: Stream) -> Result<()> {
+        assert!(data.len() <= self.bytes);
+        ck!(cudaMemcpyAsync(self.ptr, data.as_ptr() as P, data.len(), 1, s));
+        Ok(())
+    }
+    pub fn upload_at(&self, offset: usize, data: &[u8], s: Stream) -> Result<()> {
+        assert!(offset + data.len() <= self.bytes);
+        ck!(cudaMemcpyAsync(self.at(offset), data.as_ptr() as P, data.len(), 1, s));
+        Ok(())
+    }
+    pub fn download(&self, out: &mut [u8], s: Stream) -> Result<()> {
+        assert!(out.len() <= self.bytes);
+        ck!(cudaMemcpyAsync(out.as_mut_ptr() as M, self.ptr, out.len(), 2, s));
+        ck!(cudaStreamSynchronize(s));
+        Ok(())
+    }
+    pub fn zero(&self, s: Stream) -> Result<()> {
+        ck!(cudaMemsetAsync(self.ptr, 0, self.bytes, s));
+        Ok(())
+    }
+    pub fn at(&self, offset: usize) -> M {
+        unsafe { (self.ptr as *mut u8).add(offset) as M }
+    }
+    pub fn f32(&self) -> *mut f32 {
+        self.ptr as *mut f32
+    }
+}
+
+impl Drop for Dev {
+    fn drop(&mut self) {
+        match self.stream {
+            Some(s) => unsafe { cudaFreeAsync(self.ptr, s) },
+            None => unsafe { cudaFree(self.ptr) },
+        };
+        LIVE.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+/// Device-to-device or host<->device copy of `bytes` on a stream.
+pub fn copy(dst: M, src: P, bytes: usize, s: Stream) -> Result<()> {
+    ck!(cudaMemcpyAsync(dst, src, bytes, 4, s)); // cudaMemcpyDefault: unified addressing decides
+    Ok(())
+}
+
+pub fn copy_2d(dst: M, dpitch: usize, src: P, spitch: usize, width: usize, rows: usize, s: Stream) -> Result<()> {
+    ck!(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, rows, 4, s));
+    Ok(())
+}
+
+/// Page-locked host memory, so copies to the GPU run at full PCIe speed and asynchronously.
+pub struct Pinned {
+    pub ptr: *mut u8,
+    pub bytes: usize,
+}
+unsafe impl Send for Pinned {}
+unsafe impl Sync for Pinned {}
+
+impl Pinned {
+    pub fn new(bytes: usize) -> Result<Pinned> {
+        let mut p = ptr::null_mut();
+        let code = unsafe { cudaHostAlloc(&mut p, bytes.max(64), 0) };
+        if code != 0 {
+            return Err(format!("{} (pinning {} MiB)", err(code, "cudaHostAlloc"), bytes >> 20));
+        }
+        Ok(Pinned { ptr: p as *mut u8, bytes })
+    }
+    pub fn slice_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+    }
+    pub fn slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.bytes) }
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        unsafe { cudaFreeHost(self.ptr as M) };
+    }
+}
+
+pub fn stream() -> Result<Stream> {
+    let mut s = ptr::null_mut();
+    ck!(cudaStreamCreateWithFlags(&mut s, 1)); // non-blocking
+    Ok(s)
+}
+
+pub fn sync(s: Stream) -> Result<()> {
+    ck!(cudaStreamSynchronize(s));
+    Ok(())
+}
+
+pub fn event(timing: bool) -> Result<Event> {
+    let mut e = ptr::null_mut();
+    ck!(cudaEventCreateWithFlags(&mut e, if timing { 0 } else { 2 }));
+    Ok(e)
+}
+
+pub fn record(e: Event, s: Stream) -> Result<()> {
+    ck!(cudaEventRecord(e, s));
+    Ok(())
+}
+
+pub fn wait(s: Stream, e: Event) -> Result<()> {
+    ck!(cudaStreamWaitEvent(s, e, 0));
+    Ok(())
+}
+
+pub fn event_sync(e: Event) -> Result<()> {
+    ck!(cudaEventSynchronize(e));
+    Ok(())
+}
+
+pub fn elapsed_ms(a: Event, b: Event) -> f32 {
+    let mut ms = 0.0;
+    unsafe { cudaEventElapsedTime(&mut ms, a, b) };
+    ms
+}
+
+pub fn lt() -> Result<Lt> {
+    let mut h = ptr::null_mut();
+    ck!(ig_lt_create(&mut h));
+    Ok(h)
+}

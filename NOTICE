@@ -1,0 +1,13 @@
+ideogram-serve-fast
+Copyright 2026 Go Wombat
+
+This software runs Ideogram's Ideogram 4.6 dev checkpoint (https://huggingface.co/ideogram-ai/Ideogram-4.6-dev).
+The checkpoint is not part of this repository; Ideogram licenses it under the Ideogram 4.6 Non-Commercial License.
+This project is not affiliated with or endorsed by Ideogram.
+
+The latent normalization constants (src/latent_norm.rs) and the edit snapback (src/snapback.rs) are ported from
+Ideogram's reference pipeline (https://github.com/ideogram-oss/ideogram4.6), Apache-2.0.
+
+It uses NVIDIA CUTLASS (BSD-3-Clause), the CUDA runtime and cuBLASLt (NVIDIA CUDA Toolkit license), and Rust crates
+under the MIT and Apache-2.0 licenses (tokenizers, image, hyper, tokio, serde_json and others), each under its own
+license.
