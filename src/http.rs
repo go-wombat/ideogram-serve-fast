@@ -1,12 +1,11 @@
-//! HTTP API, following Ideogram's hosted API for Ideogram 4.6
-//! (https://developer.ideogram.ai/api-reference/images/generate/ideogram-4-6):
+//! HTTP API: Ideogram's API for Ideogram 4.6 (https://developer.ideogram.ai/llms.txt), same paths, fields
+//! and responses.
 //!
-//!   POST /v2/image/generate/ideogram-4-6   multipart/form-data or JSON
-//!        -> {"generation_kind", "generation_id", "seed", "data": [{"prompt", "resolution", "is_image_safe", "seed", "url"}]}
-//!   GET  /v2/generations/{generation_id}   an async generation's status and result
-//!   GET  /v2/images/{id}.{png,jpg,webp}     the images the `url` fields point to
-//!   POST /generate                          JSON in, the image file out
-//!   GET  /health                            status and active settings
+//!   POST /v2/image/generate/ideogram-4-6       generate, or edit with `images` (and a `mask`)
+//!   POST /v2/image/precise-edit/ideogram-4-6   edit `image`, keeping its size
+//!   GET  /v2/generations/{generation_id}       a generation's status and result
+//!   GET  /api/images/ephemeral/{id}.png        the images the `url` fields point to
+//!   GET  /health                               status and active settings
 //!
 //! One GPU worker thread runs requests in order; connections are served by tokio.
 use crate::pipeline::{self, Engine, Image, Request, Rgb, MAX_IMAGES};
@@ -37,15 +36,20 @@ pub struct Config {
     pub keep_images_bytes: usize,
 }
 
-/// Source images: at most five, 25 MB each (the hosted API's limits).
-const MAX_SOURCES: usize = 5;
+/// The hosted API's limits.
+const MAX_PROMPT: usize = 10000;
+const MAX_SEED: u64 = 2147483647;
 const MAX_FILE: usize = 25 << 20;
-const MAX_BODY: usize = 200 << 20;
-/// Async generations remembered for GET /v2/generations.
+const MAX_EDIT_FILE: usize = 50 << 20;
+const MAX_EDIT_PIXELS: usize = 67108864;
+const MAX_BODY: usize = 300 << 20;
+/// Generations remembered for GET /v2/generations.
 const KEEP_GENERATIONS: usize = 1024;
+/// The engine's largest render: larger edits are made at this size and scaled back.
+const MAX_RENDER: usize = 4096 * 4096;
 
 type Resp = Response<Full<Bytes>>;
-/// An error status and its JSON body: {"error": ...}, plus the hosted API's reject fields for 429.
+/// An error status and its JSON body: {"error": ...}, plus `reject_reason` and its fields for 429.
 type Fail = (StatusCode, Value);
 type Reply = oneshot::Receiver<Result<Vec<Image>, String>>;
 
@@ -54,15 +58,20 @@ struct Job {
     reply: oneshot::Sender<Result<Vec<Image>, String>>,
 }
 
-enum Generation {
-    Pending(u64),
-    Done(Value),
-    Failed(u64, String),
+enum Status {
+    Pending,
+    Completed(Vec<Value>),
+    Failed(String),
+}
+
+struct Generation {
+    created: String,
+    status: Status,
 }
 
 #[derive(Default)]
 struct Images {
-    map: HashMap<String, (Bytes, &'static str)>,
+    map: HashMap<String, Bytes>,
     order: VecDeque<String>,
     bytes: usize,
 }
@@ -83,11 +92,11 @@ struct State {
 }
 
 pub fn serve(mut engine: Engine, cfg: Config) -> Result<(), String> {
-    let o = &engine.opts;
+    let p = &engine.placement;
     let health = json!({
-        "status": "ok", "model": "Ideogram 4.6 dev", "api": "/v2/image/generate/ideogram-4-6",
-        "transformer": format!("{:?}", o.dit).to_lowercase(), "text_encoder": format!("{:?}", o.text).to_lowercase(),
-        "memory": if o.resident { "gpu" } else { "stream" }, "device": o.device,
+        "status": "ok", "model": "Ideogram 4.6 dev", "memory": p.memory.name(),
+        "precision": format!("{:?}", p.dit).to_lowercase(), "text_precision": format!("{:?}", engine.opts.text).to_lowercase(),
+        "ram_layers": p.dit_ram_layers, "text_ram_layers": p.text_ram_layers, "device": engine.opts.device,
         "max_queue": cfg.max_queue, "api_key_required": cfg.api_key.is_some(),
     })
     .to_string();
@@ -166,32 +175,44 @@ fn message(f: &Fail) -> String {
     f.1["error"].as_str().unwrap_or("").to_string()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Generate,
+    PreciseEdit,
+}
+
 async fn handle(req: hyper::Request<Incoming>, st: Arc<State>) -> Result<Resp, Infallible> {
     let path = req.uri().path().to_string();
     let authorized = auth(&st, req.headers());
     let out = match (req.method().clone(), path.as_str()) {
         (Method::GET, "/health") => Ok(reply(StatusCode::OK, "application/json", st.health.clone())),
-        (Method::GET, p) if p.starts_with("/v2/images/") => image(&st, &p["/v2/images/".len()..]),
+        (Method::GET, p) if p.starts_with("/api/images/ephemeral/") => image(&st, &p["/api/images/ephemeral/".len()..]),
         (Method::POST, "/v2/image/generate/ideogram-4-6") => match authorized {
-            Ok(()) => generate_v2(req, st.clone()).await,
+            Ok(()) => endpoint(req, st.clone(), Kind::Generate).await,
+            Err(e) => Err(e),
+        },
+        (Method::POST, "/v2/image/precise-edit/ideogram-4-6") => match authorized {
+            Ok(()) => endpoint(req, st.clone(), Kind::PreciseEdit).await,
             Err(e) => Err(e),
         },
         (Method::GET, p) if p.starts_with("/v2/generations/") => {
             authorized.and_then(|()| generation(&st, &p["/v2/generations/".len()..]))
         }
-        (Method::POST, "/generate") => match authorized {
-            Ok(()) => generate_simple(req, st.clone()).await,
-            Err(e) => Err(e),
-        },
-        _ => Err(fail(StatusCode::NOT_FOUND, "not found")),
+        _ => Err(fail(StatusCode::NOT_FOUND, "Not found.")),
     };
-    Ok(out.unwrap_or_else(|(status, body)| send_json(status, &body)))
+    Ok(out.unwrap_or_else(|(status, body)| {
+        let mut resp = send_json(status, &body);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            resp.headers_mut().insert(header::RETRY_AFTER, "10".parse().unwrap());
+        }
+        resp
+    }))
 }
 
 fn auth(st: &State, headers: &HeaderMap) -> Result<(), Fail> {
     match &st.cfg.api_key {
         Some(key) if headers.get("api-key").and_then(|v| v.to_str().ok()) != Some(key.as_str()) => {
-            Err(fail(StatusCode::UNAUTHORIZED, "missing or invalid Api-Key header"))
+            Err(fail(StatusCode::UNAUTHORIZED, "Invalid or missing Api-Key header."))
         }
         _ => Ok(()),
     }
@@ -226,7 +247,7 @@ async fn wait(rx: Reply) -> Result<Vec<Image>, Fail> {
     rx.await.map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?.map_err(engine_error)
 }
 
-// ---- Ideogram 4.6 API ----
+// ---- Request bodies ----
 
 /// Form fields and files, from multipart/form-data or from JSON (files as base64 strings there).
 #[derive(Default)]
@@ -242,23 +263,26 @@ impl Form {
     fn lower(&self, k: &str) -> Option<String> {
         self.get(k).map(|s| s.trim().to_ascii_lowercase())
     }
-    fn flag(&self, k: &str, default: bool) -> Result<bool, Fail> {
+    fn flag(&self, k: &str) -> Result<bool, Fail> {
         match self.lower(k).as_deref() {
-            None => Ok(default),
+            None | Some("null") => Ok(false),
             Some("true" | "1") => Ok(true),
             Some("false" | "0") => Ok(false),
             Some(v) => Err(bad(format!("{k} must be true or false, not {v}"))),
         }
     }
-    fn int(&self, k: &str) -> Result<Option<u64>, Fail> {
-        self.get(k).map(|v| v.trim().parse::<u64>().map_err(|_| bad(format!("{k} must be a non-negative integer")))).transpose()
+    fn int(&self, k: &str, lo: u64, hi: u64) -> Result<Option<u64>, Fail> {
+        match self.get(k) {
+            None => Ok(None),
+            Some(v) => match v.trim().parse::<u64>() {
+                Ok(n) if (lo..=hi).contains(&n) => Ok(Some(n)),
+                _ => Err(bad(format!("{k} must be an integer from {lo} to {hi}"))),
+            },
+        }
     }
-}
-
-struct Params {
-    req: Request,
-    format: String,
-    is_async: bool,
+    fn files(&self, name: &str) -> impl Iterator<Item = &Vec<u8>> {
+        self.files.iter().filter(move |(n, _)| n == name).map(|(_, d)| d)
+    }
 }
 
 async fn read_form(req: hyper::Request<Incoming>) -> Result<Form, Fail> {
@@ -279,13 +303,13 @@ async fn read_form(req: hyper::Request<Incoming>) -> Result<Form, Fail> {
         let mut form = Form::default();
         for (k, v) in obj {
             match (k.as_str(), v) {
-                ("images", Value::Array(list)) => {
+                ("images" | "reference_images", Value::Array(list)) => {
                     for (i, b) in list.iter().enumerate() {
-                        let s = b.as_str().ok_or_else(|| bad(format!("images[{i}] must be a base64 string")))?;
-                        form.files.push(("images".into(), base64_file(s).map_err(|e| bad(format!("images[{i}]: {e}")))?));
+                        let s = b.as_str().ok_or_else(|| bad(format!("{k}[{i}] must be a base64 string")))?;
+                        form.files.push((k.clone(), base64_file(s).map_err(|e| bad(format!("{k}[{i}]: {e}")))?));
                     }
                 }
-                ("images" | "mask", Value::String(s)) => {
+                ("images" | "reference_images" | "image" | "mask", Value::String(s)) => {
                     form.files.push((k.clone(), base64_file(s).map_err(|e| bad(format!("{k}: {e}")))?));
                 }
                 (_, Value::String(s)) => {
@@ -319,8 +343,8 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     hay[from..].windows(needle.len()).position(|w| w == needle).map(|i| i + from)
 }
 
-/// A small multipart/form-data parser: fields become strings; parts with a filename, and parts named
-/// `images` or `mask`, become files.
+/// A small multipart/form-data parser: parts with a filename, and parts named like the file fields,
+/// become files; the rest become string fields.
 fn multipart(body: &[u8], boundary: &str) -> Result<Form, Fail> {
     let delim = format!("--{boundary}").into_bytes();
     let next = [b"\r\n".as_slice(), delim.as_slice()].concat();
@@ -355,7 +379,7 @@ fn multipart(body: &[u8], boundary: &str) -> Result<Form, Fail> {
         let name = name.ok_or_else(|| bad("multipart: part without a name"))?;
         let name = name.trim_end_matches("[]").to_string();
         let data = &body[start..end];
-        if has_filename || name == "images" || name == "mask" {
+        if has_filename || ["images", "reference_images", "image", "mask"].contains(&name.as_str()) {
             form.files.push((name, data.to_vec()));
         } else {
             form.fields.insert(name, String::from_utf8_lossy(data).to_string());
@@ -365,8 +389,84 @@ fn multipart(body: &[u8], boundary: &str) -> Result<Form, Fail> {
     Ok(form)
 }
 
-fn params(form: &Form) -> Result<Params, Fail> {
+// ---- Fields ----
+
+/// What one request asks for.
+struct Params {
+    req: Request,
+    is_async: bool,
+    billing: &'static str,
+    /// A precise edit: paste the result into the full image at this window.
+    paste: Option<Paste>,
+}
+
+struct Paste {
+    full: Rgb,
+    x: usize,
+    y: usize,
+    /// The window's own size; the engine may have rendered it smaller.
+    w: usize,
+    h: usize,
+    /// Keep mask of the window at full resolution (1 = keep).
+    keep: Option<Vec<u8>>,
+}
+
+fn common(form: &Form) -> Result<(String, u64, usize, usize, bool), Fail> {
     let prompt = form.get("prompt").ok_or_else(|| bad("prompt is required"))?.to_string();
+    if prompt.chars().count() > MAX_PROMPT {
+        return Err(bad(format!("prompt is longer than {MAX_PROMPT} characters")));
+    }
+    if form.flag("enable_copyright_detection")? {
+        return Err(bad("enable_copyright_detection is not available on this server"));
+    }
+    if form.get("webhook_url").is_some() {
+        return Err(bad("webhook_url is not available on this server; use async and GET /v2/generations/{generation_id}"));
+    }
+    let steps = match form.lower("quality").as_deref() {
+        Some("very_low") => 6,
+        Some("low") => 8,
+        None | Some("medium") => 12,
+        Some("high") => 20,
+        Some(v) => return Err(bad(format!("quality must be very_low, low, medium or high, not {v}"))),
+    };
+    let seed = match form.int("seed", 0, MAX_SEED)? {
+        Some(s) => s,
+        None => u64::from(u32::from_le_bytes(random_bytes::<4>()) & 0x7fff_ffff),
+    };
+    let num_images = form.int("num_images", 1, MAX_IMAGES as u64)?.unwrap_or(1) as usize;
+    Ok((prompt, seed, steps, num_images, form.flag("async")?))
+}
+
+fn decode(name: &str, data: &[u8], max_bytes: usize) -> Result<Rgb, Fail> {
+    if data.len() > max_bytes {
+        return Err(bad(format!("{name}: larger than {} MB", max_bytes >> 20)));
+    }
+    let img = pipeline::decode_rgb(data).map_err(|e| bad(format!("{name}: {e}")))?;
+    let (lo, hi) = (img.width.min(img.height), img.width.max(img.height));
+    if hi > 6 * lo {
+        return Err(bad(format!("{name}: the aspect ratio must be between 1:6 and 6:1")));
+    }
+    Ok(img)
+}
+
+/// A mask file as keep flags (white = keep, black = edit, in between to the nearer one).
+fn decode_mask(data: &[u8], w: usize, h: usize, max_bytes: usize) -> Result<Vec<u8>, Fail> {
+    if data.len() > max_bytes {
+        return Err(bad(format!("mask: larger than {} MB", max_bytes >> 20)));
+    }
+    let m = image::load_from_memory(data).map_err(|e| bad(format!("mask: {e}")))?.to_luma8();
+    if (m.width() as usize, m.height() as usize) != (w, h) {
+        return Err(bad("the mask must be the same size as the image it edits"));
+    }
+    let keep: Vec<u8> = m.into_raw().into_iter().map(|v| u8::from(v >= 128)).collect();
+    if keep.iter().all(|&k| k == 1) || keep.iter().all(|&k| k == 0) {
+        return Err(bad("the mask must contain both black (edit) and white (keep)"));
+    }
+    Ok(keep)
+}
+
+fn generate_params(form: &Form) -> Result<Params, Fail> {
+    let (prompt, seed, steps, num_images, is_async) = common(form)?;
     match form.lower("magic_prompt").as_deref() {
         None | Some("auto" | "off") => {}
         Some("on") => return Err(bad("magic_prompt \"on\" is not available on this server yet; use \"auto\" or \"off\"")),
@@ -374,121 +474,70 @@ fn params(form: &Form) -> Result<Params, Fail> {
     }
     match form.lower("background").as_deref() {
         None | Some("auto" | "opaque") => {}
-        Some("transparent") => return Err(bad("background \"transparent\" is not supported: the model draws opaque images")),
-        Some(v) => return Err(bad(format!("background must be transparent, opaque or auto, not {v}"))),
+        Some("transparent") => return Err(bad("background \"transparent\" is not available: this model draws opaque images")),
+        Some(v) => return Err(bad(format!("background must be auto, transparent or opaque, not {v}"))),
     }
-    if form.flag("enable_copyright_detection", false)? {
-        return Err(bad("enable_copyright_detection is not available on this server"));
+    let mut refs = Vec::new();
+    for (i, data) in form.files("images").enumerate() {
+        refs.push(decode(&format!("images[{i}]"), data, MAX_FILE)?);
     }
-    if form.get("webhook_url").is_some() {
-        return Err(bad("webhook_url is not supported; use async and GET /v2/generations/{generation_id}"));
+    if refs.len() > 5 {
+        return Err(bad("at most 5 images"));
     }
-    // quality sets the number of sampling steps; `steps` (an extension) sets it directly.
-    let mut steps = match form.lower("quality").as_deref() {
-        Some("very_low") => 6,
-        Some("low") => 8,
-        None | Some("medium") => 12,
-        Some("high") => 20,
-        Some(v) => return Err(bad(format!("quality must be very_low, low, medium or high, not {v}"))),
-    };
-    if let Some(s) = form.int("steps")? {
-        steps = s as usize;
+    if let Some((name, _)) = form.files.iter().find(|(n, _)| n != "images" && n != "mask") {
+        return Err(bad(format!("unexpected file field {name}")));
     }
-    let seed = match form.int("seed")? {
-        Some(s) => s,
-        None => u64::from(u32::from_le_bytes(random_bytes::<4>()) & 0x7fff_ffff),
-    };
-    let num_images = form.int("num_images")?.unwrap_or(1) as usize;
-    if num_images == 0 || num_images > MAX_IMAGES {
-        return Err(bad(format!("num_images must be 1..{MAX_IMAGES}")));
-    }
-
-    let mut refs: Vec<Rgb> = Vec::new();
-    let mut mask_file: Option<&[u8]> = None;
-    for (name, data) in &form.files {
-        if data.len() > MAX_FILE {
-            return Err(bad(format!("{name}: files are limited to 25 MB")));
-        }
-        match name.as_str() {
-            "images" => {
-                let i = refs.len();
-                let img = pipeline::decode_rgb(data).map_err(|e| bad(format!("images[{i}]: {e}")))?;
-                let (lo, hi) = (img.width.min(img.height), img.width.max(img.height));
-                if hi > 6 * lo {
-                    return Err(bad(format!("images[{i}]: the aspect ratio must be between 1:6 and 6:1")));
-                }
-                refs.push(img);
-            }
-            "mask" => mask_file = Some(data),
-            other => return Err(bad(format!("unexpected file field {other}"))),
-        }
-    }
-    if refs.len() > MAX_SOURCES {
-        return Err(bad(format!("at most {MAX_SOURCES} images")));
-    }
-    let mask = match mask_file {
+    let very_low = form.lower("quality").as_deref() == Some("very_low");
+    let mask = match form.files("mask").next() {
         None => None,
         Some(data) => {
-            let first = refs.first().ok_or_else(|| bad("a mask needs source images"))?;
+            let first = refs.first().ok_or_else(|| bad("a mask needs images"))?;
             if refs.len() > 4 {
                 return Err(bad("a masked request takes at most three images besides the one edited"));
             }
             if form.get("size").is_some() {
                 return Err(bad("size cannot be set with a mask: the output is the first image's size"));
             }
-            let m = image::load_from_memory(data).map_err(|e| bad(format!("mask: {e}")))?.to_luma8();
-            if (m.width() as usize, m.height() as usize) != (first.width, first.height) {
-                return Err(bad("the mask must be the same size as the first image"));
-            }
-            // Black is edited, white is kept; values in between go to the nearer one.
-            let keep: Vec<u8> = m.into_raw().into_iter().map(|v| u8::from(v >= 128)).collect();
-            if keep.iter().all(|&k| k == 1) || keep.iter().all(|&k| k == 0) {
-                return Err(bad("the mask must contain both black (edit) and white (keep)"));
-            }
-            Some(keep)
+            Some(decode_mask(data, first.width, first.height, MAX_FILE)?)
         }
     };
-    let (width, height) = if mask.is_some() { (0, 0) } else { size(form.get("size"), &refs)? };
-    let format = form.lower("format").unwrap_or_else(|| "png".into());
-    if !["png", "jpeg", "jpg", "webp"].contains(&format.as_str()) {
-        return Err(bad("format must be png, jpeg or webp"));
-    }
+    let (width, height) = if mask.is_some() { (0, 0) } else { size(form.get("size"), &refs, very_low)? };
     Ok(Params {
-        req: Request { prompt, width, height, seed, steps, num_images, refs, mask, snapback: form.flag("snapback", true)? },
-        format,
-        is_async: form.flag("async", false)?,
+        req: Request { prompt, width, height, seed, steps, num_images, refs, mask, snapback: true },
+        is_async,
+        billing: "ideogram_4_6_generate",
+        paste: None,
     })
 }
 
-/// The output size for the `size` field; 0 x 0 means the first source image's own size.
-/// `auto`: 1024 x 1024 without source images (the hosted API renders at 2K); with them, the first
-/// image's own size up to 2048 x 2048 pixels, past that its proportions at 2048 x 2048 pixels.
-fn size(size: Option<&str>, refs: &[Rgb]) -> Result<(usize, usize), Fail> {
-    let (side, own) = match size.map(str::trim).unwrap_or("auto") {
-        "auto" if refs.is_empty() => (1024, false),
-        "auto" => (2048, true),
-        "auto_2k" => (2048, false),
-        "auto_4k" => (4096, false),
-        "source" if refs.is_empty() => return Err(bad("size \"source\" needs source images")),
+/// The output size for `size`: `auto` renders at the default 2K (2048 x 2048 pixels, in the first image's
+/// proportions when there is one), `auto_2k` at 2K, `auto_4k` at 4096 x 4096 pixels, `source` at the first
+/// image's own size (0 x 0 here: the engine scales it down if it is larger than it renders).
+fn size(size: Option<&str>, refs: &[Rgb], very_low: bool) -> Result<(usize, usize), Fail> {
+    let side = match size.map(str::trim).unwrap_or("auto") {
+        "auto" | "auto_2k" => 2048,
+        "auto_4k" if very_low => return Err(bad("size auto_4k is not available at quality very_low")),
+        "auto_4k" => 4096,
+        "source" if refs.is_empty() => return Err(bad("size \"source\" needs images")),
         "source" => return Ok((0, 0)),
         exact => {
-            let (w, h) = exact
+            let (w, h): (usize, usize) = exact
                 .split_once(['x', 'X'])
                 .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
                 .ok_or_else(|| bad(format!("size must be auto, auto_2k, auto_4k, source or WIDTHxHEIGHT, not {exact}")))?;
             if w % 32 != 0 || h % 32 != 0 {
                 return Err(bad(format!("size {w}x{h}: both sides must be multiples of 32")));
             }
+            if very_low && (w * h > 2048 * 2048 || w.max(h) > 4608) {
+                return Err(bad("at quality very_low, sizes are at most 2048x2048 pixels with sides up to 4608"));
+            }
             Engine::check_size(w, h).map_err(bad)?;
             return Ok((w, h));
         }
     };
     let Some(first) = refs.first() else { return Ok((side, side)) };
-    let area = side * side;
-    if own && first.width * first.height <= area {
-        return Ok((0, 0));
-    }
     // The first image's proportions at side x side pixels, on the 32-pixel grid.
+    let area = side * side;
     let scale = (area as f64 / (first.width * first.height) as f64).sqrt();
     let snap = |v: usize| ((v as f64 * scale / 32.0).round() as usize * 32).max(256);
     let (mut w, mut h) = (snap(first.width), snap(first.height));
@@ -502,6 +551,139 @@ fn size(size: Option<&str>, refs: &[Rgb]) -> Result<(usize, usize), Fail> {
     Engine::check_size(w, h).map_err(bad)?;
     Ok((w, h))
 }
+
+fn precise_edit_params(form: &Form) -> Result<Params, Fail> {
+    let (prompt, seed, steps, num_images, is_async) = common(form)?;
+    let mut images = form.files("image");
+    let data = images.next().ok_or_else(|| bad("image is required"))?;
+    if images.next().is_some() {
+        return Err(bad("send one image; more go in reference_images"));
+    }
+    let full = decode("image", data, MAX_EDIT_FILE)?;
+    if full.width * full.height > MAX_EDIT_PIXELS {
+        return Err(bad(format!("image: more than {MAX_EDIT_PIXELS} pixels")));
+    }
+    let mut refs = Vec::new();
+    for (i, data) in form.files("reference_images").enumerate() {
+        refs.push(decode(&format!("reference_images[{i}]"), data, MAX_EDIT_FILE)?);
+    }
+    if refs.len() > 4 {
+        return Err(bad("at most 4 reference_images"));
+    }
+    if let Some((name, _)) = form.files.iter().find(|(n, _)| !["image", "reference_images", "mask"].contains(&n.as_str())) {
+        return Err(bad(format!("unexpected file field {name}")));
+    }
+    let keep = match form.files("mask").next() {
+        None => None,
+        Some(m) => {
+            if refs.len() > 3 {
+                return Err(bad("a masked request takes at most 3 reference_images"));
+            }
+            Some(decode_mask(m, full.width, full.height, MAX_EDIT_FILE)?)
+        }
+    };
+    let (x, y, w, h) = window(form.get("context_window").unwrap_or("auto"), &full, keep.as_deref())?;
+    let crop = crop_rgb(&full, x, y, w, h);
+    let crop_keep = keep.as_ref().map(|k| crop_plane(k, full.width, x, y, w, h));
+    // The engine renders up to 4096 x 4096 pixels: a larger window is edited smaller and scaled back.
+    let scale = (MAX_RENDER as f64 / (w * h) as f64).sqrt().min(1.0);
+    let (rw, rh) = (((w as f64 * scale) as usize).max(1), ((h as f64 * scale) as usize).max(1));
+    let (first, mask) = if (rw, rh) == (w, h) {
+        (crop, crop_keep.clone())
+    } else {
+        let small = Rgb { data: pipeline::resize(&crop.data, w, h, rw, rh), width: rw, height: rh };
+        let mask = crop_keep.as_ref().map(|k| resize_plane(k, w, h, rw, rh));
+        (small, mask)
+    };
+    refs.insert(0, first);
+    Ok(Params {
+        req: Request { prompt, width: 0, height: 0, seed, steps, num_images, refs, mask, snapback: true },
+        is_async,
+        billing: "ideogram_4_6_precise_edit",
+        paste: Some(Paste { full, x, y, w, h, keep: crop_keep }),
+    })
+}
+
+/// The part of the image the model sees: `none` the whole image; `auto` the area around the mask's edit
+/// region (the whole image without a mask); or `x,y,width,height`.
+fn window(spec: &str, img: &Rgb, keep: Option<&[u8]>) -> Result<(usize, usize, usize, usize), Fail> {
+    let (iw, ih) = (img.width, img.height);
+    match spec.trim() {
+        "none" => Ok((0, 0, iw, ih)),
+        "auto" => {
+            let Some(keep) = keep else { return Ok((0, 0, iw, ih)) };
+            let (mut x0, mut y0, mut x1, mut y1) = (iw, ih, 0, 0);
+            for (i, _) in keep.iter().enumerate().filter(|(_, k)| **k == 0) {
+                let (x, y) = (i % iw, i / iw);
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+            // The edit region with as much context again around it, at least 512 pixels a side.
+            let grow = |a: usize, b: usize, n: usize| {
+                let side = (2 * (b - a)).max(512).min(n);
+                let start = ((a + b) / 2).saturating_sub(side / 2).min(n - side);
+                (start, side)
+            };
+            let ((x, w), (y, h)) = (grow(x0, x1, iw), grow(y0, y1, ih));
+            Ok((x, y, w, h))
+        }
+        s => {
+            let v: Vec<usize> = s.split(',').map(|p| p.trim().parse().ok()).collect::<Option<_>>()
+                .ok_or_else(|| bad("context_window must be none, auto or x,y,width,height"))?;
+            let [x, y, w, h] = v[..] else { return Err(bad("context_window must be none, auto or x,y,width,height")) };
+            if w < 256 || h < 256 || x + w > iw || y + h > ih {
+                return Err(bad(format!("context_window must lie inside the {iw}x{ih} image, at least 256 pixels a side")));
+            }
+            Ok((x, y, w, h))
+        }
+    }
+}
+
+fn crop_rgb(img: &Rgb, x: usize, y: usize, w: usize, h: usize) -> Rgb {
+    let mut data = Vec::with_capacity(w * h * 3);
+    for r in y..y + h {
+        data.extend_from_slice(&img.data[3 * (r * img.width + x)..3 * (r * img.width + x + w)]);
+    }
+    Rgb { data, width: w, height: h }
+}
+
+fn crop_plane(p: &[u8], pw: usize, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
+    (y..y + h).flat_map(|r| p[r * pw + x..r * pw + x + w].iter().copied()).collect()
+}
+
+/// Nearest-neighbour resize of a one-byte-per-pixel plane.
+fn resize_plane(p: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+    (0..nh).flat_map(|y| (0..nw).map(move |x| p[(y * h / nh) * w + x * w / nw])).collect()
+}
+
+/// Puts a precise edit's window back into the full image, at the window's own size.
+fn paste(p: &Paste, img: &Image) -> (Vec<u8>, usize, usize) {
+    let mut win = if (img.width, img.height) == (p.w, p.h) {
+        img.rgb.clone()
+    } else {
+        pipeline::resize(&img.rgb, img.width, img.height, p.w, p.h)
+    };
+    let orig = crop_rgb(&p.full, p.x, p.y, p.w, p.h);
+    match &p.keep {
+        Some(keep) => {
+            for (i, &k) in keep.iter().enumerate() {
+                if k != 0 {
+                    win[3 * i..3 * i + 3].copy_from_slice(&orig.data[3 * i..3 * i + 3]);
+                }
+            }
+        }
+        // Rendered smaller: restore what the edit did not change at full resolution.
+        None if (img.width, img.height) != (p.w, p.h) => win = crate::snapback::snapback(&win, &orig.data, p.w, p.h),
+        None => {}
+    }
+    let mut out = p.full.data.clone();
+    for r in 0..p.h {
+        let at = 3 * ((p.y + r) * p.full.width + p.x);
+        out[at..at + 3 * p.w].copy_from_slice(&win[3 * r * p.w..3 * (r + 1) * p.w]);
+    }
+    (out, p.full.width, p.full.height)
+}
+
+// ---- Responses ----
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     use std::io::Read;
@@ -519,7 +701,23 @@ fn random_id() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random_bytes::<16>())
 }
 
-/// Where clients reach this server: --public-url, else the request's (forwarded) host.
+/// UTC now as RFC 3339, e.g. 2026-12-10T09:30:00Z.
+fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Where clients reach this server: the public URL setting, else the request's (forwarded) host.
 fn base_url(st: &State, headers: &HeaderMap) -> String {
     if let Some(u) = &st.cfg.public_url {
         return u.clone();
@@ -532,170 +730,142 @@ fn base_url(st: &State, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-/// Stores the images for their URLs and builds the hosted API's response.
-fn response(st: &State, base: &str, gid: &str, p: &Params, imgs: &[Image]) -> Result<Value, Fail> {
+/// Stores the images as PNG for their URLs; returns the `GeneratedImageObject`s.
+fn store(st: &State, base: &str, p: &Params, imgs: &[Image]) -> Result<Vec<Value>, Fail> {
     let mut data = Vec::new();
     for img in imgs {
-        let (bytes, kind) = encode(img, &p.format).map_err(bad)?;
-        let ext = if kind == "image/jpeg" { "jpg" } else { p.format.as_str() };
-        let id = format!("{}.{ext}", random_id());
-        let mut store = st.images.lock().unwrap();
-        store.bytes += bytes.len();
-        store.map.insert(id.clone(), (Bytes::from(bytes), kind));
-        store.order.push_back(id.clone());
-        while store.bytes > st.cfg.keep_images_bytes && store.order.len() > 1 {
-            let old = store.order.pop_front().unwrap();
-            if let Some((b, _)) = store.map.remove(&old) {
-                store.bytes -= b.len();
+        let (rgb, w, h) = match &p.paste {
+            Some(paste_at) => paste(paste_at, img),
+            None => (img.rgb.clone(), img.width, img.height),
+        };
+        let png = encode_png(&rgb, w, h).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let id = format!("{}.png", random_id());
+        let mut images = st.images.lock().unwrap();
+        images.bytes += png.len();
+        images.map.insert(id.clone(), Bytes::from(png));
+        images.order.push_back(id.clone());
+        while images.bytes > st.cfg.keep_images_bytes && images.order.len() > 1 {
+            let old = images.order.pop_front().unwrap();
+            if let Some(b) = images.map.remove(&old) {
+                images.bytes -= b.len();
             }
         }
         data.push(json!({
-            "prompt": p.req.prompt, "resolution": format!("{}x{}", img.width, img.height),
-            "is_image_safe": true, "seed": img.seed, "url": format!("{base}/v2/images/{id}"),
+            "url": format!("{base}/api/images/ephemeral/{id}"), "prompt": p.req.prompt,
+            "resolution": format!("{w}x{h}"), "is_image_safe": true, "seed": img.seed,
         }));
     }
-    Ok(json!({"generation_kind": "sampling", "generation_id": gid, "seed": p.req.seed, "data": data}))
+    Ok(data)
 }
 
-async fn generate_v2(req: hyper::Request<Incoming>, st: Arc<State>) -> Result<Resp, Fail> {
+fn remember(st: &State, gid: &str, status: Status) {
+    let mut g = st.generations.lock().unwrap();
+    if let Some(e) = g.map.get_mut(gid) {
+        e.status = status;
+        return;
+    }
+    g.map.insert(gid.to_string(), Generation { created: now_rfc3339(), status });
+    g.order.push_back(gid.to_string());
+    while g.order.len() > KEEP_GENERATIONS {
+        let old = g.order.pop_front().unwrap();
+        g.map.remove(&old);
+    }
+}
+
+async fn endpoint(req: hyper::Request<Incoming>, st: Arc<State>, kind: Kind) -> Result<Resp, Fail> {
     let dry_run = req.uri().query().unwrap_or("").split('&').any(|kv| kv == "dry_run=true" || kv == "dry_run=1");
     let base = base_url(&st, req.headers());
-    let p = params(&read_form(req).await?)?;
+    let form = read_form(req).await?;
+    let p = match kind {
+        Kind::Generate => generate_params(&form)?,
+        Kind::PreciseEdit => precise_edit_params(&form)?,
+    };
     if dry_run {
-        // Validated; nothing is generated. Self-hosted generations cost nothing.
+        // A self-hosted generation costs nothing.
         return Ok(send_json(StatusCode::OK, &json!({
-            "dry_run": true, "num_images": p.req.num_images, "price": {"amount": 0, "currency": "USD"},
+            "object": "price_quote", "billing_identifier": p.billing, "quantity": p.req.num_images,
+            "usd_micros": 0, "credit_millis": 0, "qualifier": "exact",
         })));
     }
     let gid = random_id();
     let seed = p.req.seed;
-    let rx = submit(&st, p.req.clone())?;
-    if p.is_async {
-        {
-            let mut g = st.generations.lock().unwrap();
-            g.map.insert(gid.clone(), Generation::Pending(seed));
-            g.order.push_back(gid.clone());
-            while g.order.len() > KEEP_GENERATIONS {
-                let old = g.order.pop_front().unwrap();
-                g.map.remove(&old);
-            }
+    let envelope = |data: Option<Vec<Value>>| {
+        let mut v = json!({"generation_kind": "sampling", "generation_id": gid, "seed": seed});
+        if let Some(d) = data {
+            v["data"] = d.into();
         }
+        v
+    };
+    let rx = submit(&st, p.req.clone())?;
+    remember(&st, &gid, Status::Pending);
+    if p.is_async {
         let (st2, gid2) = (st.clone(), gid.clone());
         tokio::spawn(async move {
-            let done = match wait(rx).await.and_then(|imgs| response(&st2, &base, &gid2, &p, &imgs)) {
-                Ok(v) => Generation::Done(v),
-                Err(f) => Generation::Failed(seed, message(&f)),
+            let status = match wait(rx).await.and_then(|imgs| store(&st2, &base, &p, &imgs)) {
+                Ok(data) => Status::Completed(data),
+                Err(f) => Status::Failed(message(&f)),
             };
-            let mut g = st2.generations.lock().unwrap();
-            if g.map.contains_key(&gid2) {
-                g.map.insert(gid2, done);
-            }
+            remember(&st2, &gid2, status);
         });
-        return Ok(send_json(StatusCode::OK, &json!({"generation_kind": "sampling", "generation_id": gid, "seed": seed})));
+        return Ok(send_json(StatusCode::OK, &envelope(None)));
     }
-    let imgs = wait(rx).await?;
-    let total: f64 = imgs.iter().map(|i| i.timings.total_ms).sum();
-    let mut resp = send_json(StatusCode::OK, &response(&st, &base, &gid, &p, &imgs)?);
-    resp.headers_mut().insert("x-generation-ms", format!("{total:.0}").parse().unwrap());
-    Ok(resp)
+    let result = wait(rx).await.and_then(|imgs| store(&st, &base, &p, &imgs).map(|d| (d, imgs)));
+    match result {
+        Ok((data, imgs)) => {
+            remember(&st, &gid, Status::Completed(data.clone()));
+            let total: f64 = imgs.iter().map(|i| i.timings.total_ms).sum();
+            let mut resp = send_json(StatusCode::OK, &envelope(Some(data)));
+            resp.headers_mut().insert("x-generation-ms", format!("{total:.0}").parse().unwrap());
+            Ok(resp)
+        }
+        Err(f) => {
+            remember(&st, &gid, Status::Failed(message(&f)));
+            Err(f)
+        }
+    }
 }
 
+/// GET /v2/generations/{generation_id}: the hosted API's `GenerationResponse`.
 fn generation(st: &State, id: &str) -> Result<Resp, Fail> {
     let g = st.generations.lock().unwrap();
-    let v = match g.map.get(id) {
-        None => return Err(fail(StatusCode::NOT_FOUND, "unknown generation_id")),
-        Some(Generation::Pending(seed)) => json!({
-            "generation_kind": "sampling", "generation_id": id, "seed": seed, "status": "pending",
-        }),
-        Some(Generation::Done(v)) => {
-            let mut v = v.clone();
+    let e = g.map.get(id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "Generation not found."))?;
+    let mut v = json!({"generation_id": id, "created": e.created});
+    match &e.status {
+        Status::Pending => v["status"] = "pending".into(),
+        Status::Completed(data) => {
             v["status"] = "completed".into();
-            v
+            v["response_type"] = "url".into();
+            let items: Vec<Value> = data
+                .iter()
+                .map(|d| {
+                    let mut d = d.clone();
+                    d["object_type"] = "image.generation".into();
+                    d
+                })
+                .collect();
+            v["data"] = items.into();
         }
-        Some(Generation::Failed(seed, e)) => json!({
-            "generation_kind": "sampling", "generation_id": id, "seed": seed, "status": "failed", "error": e,
-        }),
-    };
+        Status::Failed(reason) => {
+            v["status"] = "failed".into();
+            v["failure_reason"] = reason.clone().into();
+        }
+    }
     Ok(send_json(StatusCode::OK, &v))
 }
 
 fn image(st: &State, id: &str) -> Result<Resp, Fail> {
-    let store = st.images.lock().unwrap();
-    let (bytes, kind) = store.map.get(id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "image not found or expired"))?;
-    let mut resp = reply(StatusCode::OK, kind, bytes.clone());
+    let images = st.images.lock().unwrap();
+    let bytes = images.map.get(id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "Image not found or expired."))?;
+    let mut resp = reply(StatusCode::OK, "image/png", bytes.clone());
     resp.headers_mut().insert(header::CACHE_CONTROL, "private, max-age=86400, immutable".parse().unwrap());
     Ok(resp)
 }
 
-// ---- POST /generate: JSON in, the image file out ----
-
-async fn generate_simple(req: hyper::Request<Incoming>, st: Arc<State>) -> Result<Resp, Fail> {
-    let body = Limited::new(req.into_body(), MAX_BODY).collect().await.map_err(|e| bad(format!("body: {e}")))?;
-    let v: Value = serde_json::from_slice(&body.to_bytes()).map_err(|e| bad(format!("json: {e}")))?;
-    let prompt = v["prompt"].as_str().ok_or_else(|| bad("prompt is required"))?.to_string();
-    let num = |k: &str, d: u64| v.get(k).map_or(Some(d), |x| x.as_u64()).ok_or_else(|| bad(format!("{k} must be a number")));
-    // "images": base64 PNG/JPEG/WebP reference images (edits); size then defaults to the first one's.
-    let mut refs = Vec::new();
-    for (i, b) in v["images"].as_array().map_or(&[][..], |a| a.as_slice()).iter().enumerate() {
-        let s = b.as_str().ok_or_else(|| bad(format!("images[{i}] must be a base64 string")))?;
-        let bytes = base64_file(s).map_err(|e| bad(format!("images[{i}]: {e}")))?;
-        refs.push(pipeline::decode_rgb(&bytes).map_err(|e| bad(format!("images[{i}]: {e}")))?);
-    }
-    let size = if refs.is_empty() { 1024 } else { 0 };
-    let r = Request {
-        prompt,
-        width: num("width", size)? as usize,
-        height: num("height", size)? as usize,
-        seed: num("seed", 0)?,
-        steps: num("steps", 12)? as usize,
-        num_images: 1,
-        refs,
-        mask: None,
-        snapback: v["snapback"].as_bool().unwrap_or(true),
-    };
-    if r.width != 0 || r.height != 0 {
-        Engine::check_size(r.width, r.height).map_err(bad)?;
-    }
-    let format = v["format"].as_str().unwrap_or("png").to_string();
-    let as_json = v["response"].as_str() == Some("json");
-    let img = wait(submit(&st, r.clone())?).await?.remove(0);
-    let (bytes, kind) = encode(&img, &format).map_err(bad)?;
-    let t = &img.timings;
-    if as_json {
-        let body = json!({
-            "image": base64::engine::general_purpose::STANDARD.encode(&bytes),
-            "format": format, "width": img.width, "height": img.height, "seed": r.seed, "steps": r.steps,
-            "timings_ms": {"text": t.text_ms, "prep": t.prep_ms, "steps": t.steps_ms, "decode": t.decode_ms,
-                           "total": t.total_ms},
-            "tokens": t.tokens,
-        });
-        return Ok(send_json(StatusCode::OK, &body));
-    }
-    let mut resp = reply(StatusCode::OK, kind, bytes);
-    resp.headers_mut().insert("x-generation-ms", format!("{:.0}", t.total_ms).parse().unwrap());
-    Ok(resp)
-}
-
-fn encode(img: &Image, format: &str) -> Result<(Vec<u8>, &'static str), String> {
+fn encode_png(rgb: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     use image::ImageEncoder;
     let mut buf = Vec::new();
-    let (w, h, t) = (img.width as u32, img.height as u32, image::ExtendedColorType::Rgb8);
-    let kind = match format {
-        "png" => {
-            image::codecs::png::PngEncoder::new(&mut buf).write_image(&img.rgb, w, h, t).map_err(|e| e.to_string())?;
-            "image/png"
-        }
-        "jpeg" | "jpg" => {
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 95)
-                .write_image(&img.rgb, w, h, t)
-                .map_err(|e| e.to_string())?;
-            "image/jpeg"
-        }
-        "webp" => {
-            image::codecs::webp::WebPEncoder::new_lossless(&mut buf).write_image(&img.rgb, w, h, t).map_err(|e| e.to_string())?;
-            "image/webp"
-        }
-        f => return Err(format!("unknown format {f} (png, jpeg or webp)")),
-    };
-    Ok((buf, kind))
+    image::codecs::png::PngEncoder::new(&mut buf)
+        .write_image(rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
 }

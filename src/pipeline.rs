@@ -16,14 +16,110 @@ use std::{
     time::Instant,
 };
 
+/// Where the weights live. `auto` keeps as much as fits on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    Auto,
+    /// Everything on the GPU.
+    Gpu,
+    /// Text encoder in RAM, transformer on the GPU.
+    Fast,
+    /// Text encoder and half of the transformer layers in RAM.
+    Balanced,
+    /// Text encoder and every transformer layer in RAM.
+    Minimal,
+}
+
+impl Memory {
+    pub fn parse(s: &str) -> Result<Memory> {
+        Ok(match s {
+            "auto" => Memory::Auto,
+            "gpu" => Memory::Gpu,
+            "fast" => Memory::Fast,
+            "balanced" => Memory::Balanced,
+            "minimal" => Memory::Minimal,
+            m => return Err(format!("unknown memory mode {m} (auto, gpu, fast, balanced or minimal)")),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Memory::Auto => "auto",
+            Memory::Gpu => "gpu",
+            Memory::Fast => "fast",
+            Memory::Balanced => "balanced",
+            Memory::Minimal => "minimal",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub model: PathBuf,
-    pub dit: Format,
+    /// Transformer precision; None picks FP8 on SM120 GPUs and BF16 elsewhere.
+    pub dit: Option<Format>,
     pub text: Format,
-    /// Keep all DiT layers on the GPU instead of streaming them from pinned host memory.
-    pub resident: bool,
+    pub memory: Memory,
+    /// Transformer layers kept in RAM, instead of the mode's number. Any positive value also keeps the text
+    /// encoder in RAM.
+    pub ram_layers: Option<usize>,
+    /// GPU memory `auto` may plan for, in MiB; 0 means what is free at startup.
+    pub vram_mib: usize,
     pub device: i32,
+}
+
+/// What `Engine::load` chose from the options.
+#[derive(Clone, Debug)]
+pub struct Placement {
+    pub memory: Memory,
+    pub dit: Format,
+    pub text_ram_layers: usize,
+    pub dit_ram_layers: usize,
+}
+
+/// Device memory `auto` leaves for a request's buffers: what a 2048 x 2048 request needs besides the weights,
+/// with headroom. Measured on an RTX 5060 Ti: 5,492 MiB for the whole process in `minimal`, the VAE decode the most.
+pub const WORK_BYTES: usize = WORK_MIB << 20;
+pub const WORK_MIB: usize = 5632;
+
+/// Picks the transformer precision and the layers kept in RAM.
+fn place(opts: &Options, sm120: bool, free: usize) -> Result<Placement> {
+    let dit_fmt = opts.dit.unwrap_or(if sm120 { Format::Fp8 } else { Format::Bf16 });
+    if !sm120 && (dit_fmt == Format::Fp8 || opts.text == Format::Fp8) {
+        return Err("FP8 needs an SM120 GPU (RTX 50 or RTX PRO Blackwell); use bf16".into());
+    }
+    let (nt, nd) = (crate::text::LAYERS, schedule::LAYERS);
+    let (tl, dl) = (crate::text::layer_bytes(opts.text), dit::layer_bytes(dit_fmt));
+    let (mut text_ram, mut dit_ram) = match opts.memory {
+        Memory::Gpu => (0, 0),
+        Memory::Fast => (nt, 0),
+        Memory::Balanced => (nt, nd / 2),
+        Memory::Minimal => (nt, nd),
+        Memory::Auto => {
+            let budget = if opts.vram_mib > 0 { opts.vram_mib << 20 } else { free };
+            if nt * tl + nd * dl + WORK_BYTES <= budget {
+                (0, 0)
+            } else {
+                // The fewest transformer layers in RAM that fit; streaming needs two layer slots.
+                let fits = |k: usize| (nd - k) * dl + if k > 0 { 2 * dl } else { 0 } + WORK_BYTES <= budget;
+                (nt, (0..=nd).find(|&k| fits(k)).unwrap_or(nd))
+            }
+        }
+    };
+    if let Some(r) = opts.ram_layers {
+        dit_ram = r.min(nd);
+        if r > 0 {
+            text_ram = nt;
+        }
+    }
+    let memory = match (opts.memory, text_ram, dit_ram) {
+        (Memory::Auto, ..) => Memory::Auto,
+        (_, 0, 0) => Memory::Gpu,
+        (_, _, 0) => Memory::Fast,
+        (_, _, r) if r == nd => Memory::Minimal,
+        (m, ..) => m,
+    };
+    Ok(Placement { memory, dit: dit_fmt, text_ram_layers: text_ram, dit_ram_layers: dit_ram })
 }
 
 /// An RGB8 image.
@@ -82,6 +178,7 @@ pub struct Image {
 
 pub struct Engine {
     pub opts: Options,
+    pub placement: Placement,
     ctx: Ctx,
     te: TextEncoder,
     dit: Dit,
@@ -99,20 +196,30 @@ impl Engine {
         let t0 = Instant::now();
         cuda::set_device(opts.device)?;
         let ctx = Ctx::new()?;
-        eprintln!("loading text encoder ({:?})", opts.text);
-        let te = TextEncoder::load(&opts.model, opts.text, false)?;
-        eprintln!("loading transformer ({:?}, {})", opts.dit, if opts.resident { "resident" } else { "streamed" });
-        let dit = Dit::load(&opts.model, opts.dit, opts.resident, &ctx)?;
+        let (major, minor) = cuda::compute_capability(opts.device)?;
+        let placement = place(&opts, major == 12, cuda::mem_info().0)?;
+        let p = &placement;
+        eprintln!(
+            "sm_{major}{minor}, memory {}: text encoder {:?} with {}/{} layers in RAM, transformer {:?} with {}/{} \
+             layers in RAM",
+            p.memory.name(), opts.text, p.text_ram_layers, crate::text::LAYERS, p.dit, p.dit_ram_layers,
+            schedule::LAYERS
+        );
+        let te = TextEncoder::load(&opts.model, opts.text, p.text_ram_layers)?;
+        let dit = Dit::load(&opts.model, p.dit, p.dit_ram_layers, &ctx)?;
         let vae = Vae::load(&opts.model)?;
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "loaded in {:.1} s: text {:.2} GB + transformer {:.2} GB pinned, VAE {:.0} MB",
+            "loaded in {:.1} s: {:.2} GB pinned RAM (text {:.2}, transformer {:.2}), {:.2} GB of weights on the GPU, \
+             VAE {:.0} MB",
             load_ms / 1e3,
+            (te.host_bytes() + dit.host_bytes()) as f64 / 1e9,
             te.host_bytes() as f64 / 1e9,
             dit.host_bytes() as f64 / 1e9,
+            (te.device_bytes() + dit.device_bytes()) as f64 / 1e9,
             vae.weight_bytes() as f64 / 1e6
         );
-        Ok(Engine { opts, ctx, te, dit, vae, mods: HashMap::new(), load_ms })
+        Ok(Engine { opts, placement, ctx, te, dit, vae, mods: HashMap::new(), load_ms })
     }
 
     pub fn check_size(width: usize, height: usize) -> Result<()> {

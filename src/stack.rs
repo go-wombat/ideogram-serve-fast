@@ -179,40 +179,65 @@ pub fn ptr(base: *const u8, off: usize) -> *const c_void {
     unsafe { base.add(off) as *const c_void }
 }
 
-/// Per-layer blobs, either all resident on the GPU or streamed through two slots.
+/// Per-layer blobs: some resident on the GPU, the rest kept in pinned host memory and streamed through two
+/// device slots while the previous layer computes.
 pub struct Stack {
-    host: Vec<Pinned>,
-    dev: Vec<Dev>,
-    resident: bool,
+    /// Resident layers' device copies (None for streamed layers).
+    dev: Vec<Option<Dev>>,
+    /// Streamed layers' pinned copies (None for resident layers).
+    host: Vec<Option<Pinned>>,
+    /// Streamed layers in order, and each layer's index in that list.
+    streamed: Vec<usize>,
+    pos: Vec<Option<usize>>,
+    slots: Vec<Dev>,
     copy: Stream,
     ready: [Event; 2],
     free: [Event; 2],
+    /// Streamed uses in the current pass, and how many copies have been issued.
     total: usize,
     issued: usize,
     pub layer_bytes: usize,
 }
 unsafe impl Send for Stack {}
 
+/// Which of `layers` layers to stream when `ram` of them stay in host memory: spread evenly, so each copy
+/// overlaps the compute of the resident layers before it.
+pub fn streamed_layers(layers: usize, ram: usize) -> Vec<usize> {
+    let ram = ram.min(layers);
+    (0..ram).map(|k| (k * layers + layers / 2) / ram.max(1)).map(|l| l.min(layers - 1)).collect()
+}
+
 impl Stack {
-    pub fn new(host: Vec<Pinned>, resident: bool) -> Result<Stack> {
+    /// `ram`: how many layers stay in pinned host memory (0: all on the GPU; all: everything streamed).
+    pub fn new(host: Vec<Pinned>, ram: usize) -> Result<Stack> {
+        let layers = host.len();
         let layer_bytes = host[0].bytes;
+        let streamed = streamed_layers(layers, ram);
+        let mut pos = vec![None; layers];
+        for (i, &l) in streamed.iter().enumerate() {
+            pos[l] = Some(i);
+        }
         let copy = cuda::stream()?;
-        let mut dev = Vec::new();
-        let host = if resident {
-            for h in &host {
+        let mut dev = Vec::with_capacity(layers);
+        let mut kept = Vec::with_capacity(layers);
+        for (l, h) in host.into_iter().enumerate() {
+            if pos[l].is_some() {
+                dev.push(None);
+                kept.push(Some(h));
+            } else {
                 let d = Dev::new(layer_bytes)?;
                 d.upload(h.slice(), copy)?;
-                dev.push(d);
+                cuda::sync(copy)?;
+                dev.push(Some(d));
+                kept.push(None);
             }
-            cuda::sync(copy)?;
-            Vec::new()
-        } else {
-            host
-        };
+        }
         Ok(Stack {
-            host,
             dev,
-            resident,
+            host: kept,
+            streamed,
+            pos,
+            slots: Vec::new(),
             copy,
             ready: [cuda::event(false)?, cuda::event(false)?],
             free: [cuda::event(false)?, cuda::event(false)?],
@@ -223,70 +248,85 @@ impl Stack {
     }
 
     pub fn layers(&self) -> usize {
-        if self.resident { self.dev.len() } else { self.host.len() }
+        self.dev.len()
     }
 
-    /// Allocate the two streaming slots (no-op when resident).
+    /// Pinned host bytes and resident device bytes.
+    pub fn host_bytes(&self) -> usize {
+        self.streamed.len() * self.layer_bytes
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        (self.layers() - self.streamed.len()) * self.layer_bytes
+    }
+
+    /// Allocate the two streaming slots (no-op when every layer is resident).
     pub fn open(&mut self) -> Result<()> {
-        if !self.resident && self.dev.is_empty() {
-            self.dev = vec![Dev::new(self.layer_bytes)?, Dev::new(self.layer_bytes)?];
+        if !self.streamed.is_empty() && self.slots.is_empty() {
+            self.slots = vec![Dev::new(self.layer_bytes)?, Dev::new(self.layer_bytes)?];
         }
         Ok(())
     }
 
     /// Free the streaming slots after a pass.
     pub fn close(&mut self) -> Result<()> {
-        if !self.resident {
+        if !self.slots.is_empty() {
             cuda::sync(self.copy)?;
-            self.dev.clear();
+            self.slots.clear();
         }
         Ok(())
     }
 
-    /// Begin `total` layer uses in order (layer = use % layers), prefetching the first two.
-    pub fn start(&mut self, total: usize) -> Result<()> {
+    /// Begin `uses` layer uses in order (layer = use % layers), prefetching the first two streamed ones.
+    pub fn start(&mut self, uses: usize) -> Result<()> {
         self.open()?;
-        self.total = total;
+        let (layers, ram) = (self.layers(), self.streamed.len());
+        // Streamed uses among the first `uses`: whole passes plus the streamed layers of the last partial one.
+        self.total = uses / layers * ram + self.streamed.iter().filter(|&&l| l < uses % layers).count();
         self.issued = 0;
-        if !self.resident {
-            for _ in 0..2.min(total) {
-                self.prefetch()?;
-            }
+        for _ in 0..2.min(self.total) {
+            self.prefetch()?;
         }
         Ok(())
     }
 
     fn prefetch(&mut self) -> Result<()> {
-        let g = self.issued;
-        let slot = g % 2;
-        if g >= 2 {
+        let j = self.issued;
+        let slot = j % 2;
+        if j >= 2 {
             cuda::wait(self.copy, self.free[slot])?;
         }
-        let h = &self.host[g % self.host.len()];
-        cuda::copy(self.dev[slot].ptr, h.ptr as *const c_void, h.bytes, self.copy)?;
+        let h = self.host[self.streamed[j % self.streamed.len()]].as_ref().unwrap();
+        cuda::copy(self.slots[slot].ptr, h.ptr as *const c_void, h.bytes, self.copy)?;
         cuda::record(self.ready[slot], self.copy)?;
         self.issued += 1;
         Ok(())
     }
 
-    /// Device address of use g's layer, once its copy has landed (ordered on stream s).
-    pub fn get(&mut self, g: usize, s: Stream) -> Result<*const u8> {
-        if self.resident {
-            return Ok(self.dev[g % self.dev.len()].ptr as *const u8);
-        }
-        let slot = g % 2;
-        cuda::wait(s, self.ready[slot])?;
-        Ok(self.dev[slot].ptr as *const u8)
+    /// Index of use g among the streamed uses, if its layer is streamed.
+    fn streamed_use(&self, g: usize) -> Option<usize> {
+        let layers = self.layers();
+        self.pos[g % layers].map(|p| g / layers * self.streamed.len() + p)
     }
 
-    /// Use g is done with its slot (after the work already queued on s); start the next copy.
-    pub fn release(&mut self, g: usize, s: Stream) -> Result<()> {
-        if self.resident {
-            return Ok(());
+    /// Device address of use g's layer, once its copy has landed (ordered on stream s).
+    pub fn get(&mut self, g: usize, s: Stream) -> Result<*const u8> {
+        match self.streamed_use(g) {
+            None => Ok(self.dev[g % self.layers()].as_ref().unwrap().ptr as *const u8),
+            Some(j) => {
+                cuda::wait(s, self.ready[j % 2])?;
+                Ok(self.slots[j % 2].ptr as *const u8)
+            }
         }
-        cuda::record(self.free[g % 2], s)?;
-        if self.issued < self.total {
-            self.prefetch()?;
+    }
+
+    /// Use g is done with its layer (after the work already queued on s); start the next copy.
+    pub fn release(&mut self, g: usize, s: Stream) -> Result<()> {
+        if let Some(j) = self.streamed_use(g) {
+            cuda::record(self.free[j % 2], s)?;
+            if self.issued < self.total {
+                self.prefetch()?;
+            }
         }
         Ok(())
     }

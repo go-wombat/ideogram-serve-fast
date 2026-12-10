@@ -13,7 +13,7 @@ mod stack;
 mod text;
 mod vae;
 
-use pipeline::{Engine, Options, Request};
+use pipeline::{Engine, Memory, Options, Request};
 use stack::Format;
 use std::{collections::HashMap, path::PathBuf, time::Instant};
 
@@ -37,10 +37,14 @@ commands:
 
 options:
   --model DIR        model directory (default /models/ideogram-4.6-dev)
-  --dit fp8|bf16     transformer weights and GEMMs (default fp8)
-  --text bf16|fp8    text encoder weights (default bf16)
-  --memory stream|gpu  stream transformer layers from pinned RAM (default) or keep them on the GPU
-  --device N         CUDA device (default 0)";
+  --memory auto|gpu|fast|balanced|minimal  where the weights live (default auto: as much as fits on the GPU)
+  --ram-layers N     transformer layers kept in RAM (0-34), instead of the mode's number
+  --vram-mib N       GPU memory auto may plan for (default: what is free at startup)
+  --precision auto|fp8|bf16  transformer (default auto: FP8 on SM120, BF16 elsewhere)
+  --text-precision bf16|fp8  text encoder weights (default bf16)
+  --device N         CUDA device (default 0)
+
+Every option can also be set as IDEOGRAM_<NAME>, e.g. IDEOGRAM_MEMORY=minimal or IDEOGRAM_API_KEY.";
 
 fn parse(args: &[String]) -> Result<(String, HashMap<String, String>), String> {
     let cmd = args.first().cloned().ok_or(USAGE)?;
@@ -62,17 +66,30 @@ fn get<T: std::str::FromStr>(o: &HashMap<String, String>, key: &str, default: T)
     }
 }
 
+/// A flag's value, else its IDEOGRAM_* environment variable (as Docker Compose sets them), else the default.
+fn setting<T: std::str::FromStr>(o: &HashMap<String, String>, key: &str, default: T) -> Result<T, String> {
+    let env = format!("IDEOGRAM_{}", key.to_uppercase().replace('-', "_"));
+    match o.get(key).cloned().or_else(|| std::env::var(&env).ok().filter(|v| !v.trim().is_empty())) {
+        Some(v) => v.trim().parse().map_err(|_| format!("bad value for --{key} / {env}: {v}")),
+        None => Ok(default),
+    }
+}
+
 fn options(o: &HashMap<String, String>) -> Result<Options, String> {
+    let precision: String = setting(o, "precision", "auto".to_string())?;
+    let ram_layers: String = setting(o, "ram-layers", String::new())?;
     Ok(Options {
-        model: PathBuf::from(o.get("model").map_or("/models/ideogram-4.6-dev", |s| s.as_str())),
-        dit: Format::parse(o.get("dit").map_or("fp8", |s| s.as_str()))?,
-        text: Format::parse(o.get("text").map_or("bf16", |s| s.as_str()))?,
-        resident: match o.get("memory").map_or("stream", |s| s.as_str()) {
-            "stream" => false,
-            "gpu" => true,
-            m => return Err(format!("unknown --memory {m} (stream or gpu)")),
+        model: PathBuf::from(setting(o, "model", "/models/ideogram-4.6-dev".to_string())?),
+        dit: if precision == "auto" { None } else { Some(Format::parse(&precision)?) },
+        text: Format::parse(&setting(o, "text-precision", "bf16".to_string())?)?,
+        memory: Memory::parse(&setting(o, "memory", "auto".to_string())?)?,
+        ram_layers: if ram_layers.is_empty() {
+            None
+        } else {
+            Some(ram_layers.parse().map_err(|_| format!("bad value for --ram-layers: {ram_layers}"))?)
         },
-        device: get(o, "device", 0)?,
+        vram_mib: setting(o, "vram-mib", 0)?,
+        device: setting(o, "device", 0)?,
     })
 }
 
@@ -128,10 +145,12 @@ fn run() -> Result<(), String> {
         "serve" => {
             let cfg = http::Config {
                 listen: o.get("listen").cloned().unwrap_or_else(|| "0.0.0.0:8080".into()),
-                api_key: o.get("api-key").cloned().or_else(|| std::env::var("IDEOGRAM_API_KEY").ok()),
-                public_url: o.get("public-url").map(|u| u.trim_end_matches('/').to_string()),
-                max_queue: get(&o, "max-queue", 16)?,
-                keep_images_bytes: get::<usize>(&o, "keep-images-mib", 512)? << 20,
+                api_key: Some(setting(&o, "api-key", String::new())?).filter(|k| !k.is_empty()),
+                public_url: Some(setting(&o, "public-url", String::new())?)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| u.trim_end_matches('/').to_string()),
+                max_queue: setting(&o, "max-queue", 16)?,
+                keep_images_bytes: setting::<usize>(&o, "keep-images-mib", 512)? << 20,
             };
             let engine = Engine::load(options(&o)?)?;
             http::serve(engine, cfg)
@@ -185,7 +204,9 @@ fn bench(o: &HashMap<String, String>) -> Result<(), String> {
             let t = &img.timings;
             let line = serde_json::json!({
                 "size": size, "prompt_index": pi, "run": r, "seed": seed, "steps": req.steps,
-                "dit": format!("{:?}", opts.dit), "text": format!("{:?}", opts.text), "resident": opts.resident,
+                "dit": format!("{:?}", engine.placement.dit), "text": format!("{:?}", opts.text),
+                "memory": engine.placement.memory.name(), "text_ram_layers": engine.placement.text_ram_layers,
+                "dit_ram_layers": engine.placement.dit_ram_layers,
                 "device": opts.device, "tokens": t.tokens,
                 "text_ms": t.text_ms, "prep_ms": t.prep_ms, "steps_ms": t.steps_ms,
                 "step_ms": t.steps_ms / req.steps as f64, "decode_ms": t.decode_ms, "total_ms": t.total_ms,
@@ -203,7 +224,7 @@ fn bench(o: &HashMap<String, String>) -> Result<(), String> {
                 writeln!(f, "{line}").map_err(|e| e.to_string())?;
             }
             if let Some(dir) = &out_dir {
-                let name = format!("{:?}-{}-p{pi}-{size}-seed{seed}-run{r}.png", opts.dit, if opts.resident { "gpu" } else { "stream" })
+                let name = format!("{:?}-ram{}-p{pi}-{size}-seed{seed}-run{r}.png", engine.placement.dit, engine.placement.dit_ram_layers)
                     .to_lowercase();
                 save_png(&dir.join(name), &img.rgb, img.width, img.height)?;
             }

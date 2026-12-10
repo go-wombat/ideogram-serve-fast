@@ -294,16 +294,18 @@ fn norms(t: &mut T) -> Result<()> {
 
 fn conv(t: &mut T) -> Result<()> {
     let s = t.ctx.s;
-    for &(h, w, c, k, pad, st) in &[(12usize, 10usize, 32usize, 16usize, 1usize, 1usize), (9, 11, 8, 8, 1, 1), (16, 16, 64, 128, 1, 1),
-                                    (17, 13, 32, 32, 0, 2)] {
+    // (h, w, c, k, pad, stride, output rows per band; 0 leaves one band at these sizes).
+    for &(h, w, c, k, pad, st, rows) in &[(12usize, 10usize, 32usize, 16usize, 1usize, 1usize, 0i32), (9, 11, 8, 8, 1, 1, 0),
+                                          (16, 16, 64, 128, 1, 1, 0), (17, 13, 32, 32, 0, 2, 0), (17, 13, 32, 32, 1, 1, 4),
+                                          (17, 13, 32, 32, 0, 2, 3), (12, 10, 8, 8, 1, 1, 5)] {
         let (oh, ow) = ((h + 2 * pad - 3) / st + 1, (w + 2 * pad - 3) / st + 1);
         let x = t.bf16(h * w * c, 1.0);
         let wt = t.bf16(k * 9 * c, 0.1);
         let b = t.bf16(k, 0.5);
         let (dx, dw, db) = (t.up16(&x)?, t.up16(&wt)?, t.up16(&b)?);
         let y = Dev::new(oh * ow * k * 2)?;
-        ck!(cuda::ig_conv2d(1, h as i32, w as i32, c as i32, k as i32, 3, pad as i32, st as i32, dx.ptr, dw.ptr, db.ptr, 1, y.ptr,
-                            t.ctx.work.ptr, t.ctx.work.bytes, s));
+        ck!(cuda::ig_conv2d_rows(rows, h as i32, w as i32, c as i32, k as i32, 3, pad as i32, st as i32, dx.ptr, dw.ptr,
+                                 db.ptr, 1, y.ptr, t.ctx.work.ptr, t.ctx.work.bytes, s));
         let got = t.down16(&y, oh * ow * k)?;
         let (xf, wf, bf) = (f(&x), f(&wt), f(&b));
         let mut want = vec![0f32; oh * ow * k];
@@ -327,7 +329,7 @@ fn conv(t: &mut T) -> Result<()> {
                 }
             }
         }
-        t.check(&format!("conv3x3 {h}x{w} {c}->{k} pad {pad} stride {st}"), &got, &want, 1e-2);
+        t.check(&format!("conv3x3 {h}x{w} {c}->{k} pad {pad} stride {st} bands of {rows} rows"), &got, &want, 1e-2);
     }
     // GroupNorm(32) + SiLU.
     let (px, c) = (1000usize, 128usize);

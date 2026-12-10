@@ -15,8 +15,8 @@ On an RTX 5060 Ti 16 GB with 12 steps:
 
 | | 512×512 | 1024×1024 | 1536×1536 |
 | --- | :---: | :---: | :---: |
-| Layers streamed from RAM (default) | 9.4 s | **14.3 s** | 39.0 s |
-| Layers kept on the GPU (`--memory gpu`) | **4.1 s** | 14.3 s | 39.0 s |
+| `minimal`: transformer streamed from RAM | 9.4 s | **14.3 s** | 39.0 s |
+| `fast`: transformer on the GPU (`auto` on 16 GB) | **4.1 s** | 14.3 s | 39.0 s |
 | Edit with one reference image | — | 19.4 s | — |
 
 From 1024×1024 up, streaming the transformer costs nothing: each 254 MB layer crosses PCIe in 20 ms while the
@@ -28,21 +28,21 @@ Whole-process VRAM as `nvidia-smi` reports it:
 
 | | 512×512 | 1024×1024 | 1536×1536 |
 | --- | :---: | :---: | :---: |
-| Layers streamed from RAM (default) | **1,056 MiB** | **1,698 MiB** | 3,306 MiB |
-| Layers kept on the GPU (`--memory gpu`) | 9,338 MiB | 9,980 MiB | 11,588 MiB |
+| `minimal`: transformer streamed from RAM | **1,056 MiB** | **1,698 MiB** | 3,306 MiB |
+| `fast`: transformer on the GPU (`auto` on 16 GB) | 9,338 MiB | 9,980 MiB | 11,588 MiB |
 
 Ideogram's reference pipeline moves all 33,397 MiB of its BF16 weights to the GPU before it starts, and its FP8 and
 NF4 versions are sized for a 24 GB card. ideogram-serve-fast needs **31× less VRAM** than those weights alone at
 512×512 and **19.7× less** at 1024×1024.
 
 The weights wait in pinned RAM instead: 13.9 GB for the text encoder and 9.2 GB for the FP8 transformer. Pass
-`--text fp8` to halve the text encoder to 7 GB.
+`IDEOGRAM_TEXT_PRECISION=fp8` to halve the text encoder to 7 GB.
 
 ## Quality
 
 The FP8 transformer keeps a scale for every weight row and for every token. With the same seed it draws the same
 picture and the same lettering as BF16; small details move the way they do between neighboring seeds. Pass
-`--dit bf16` for the full-precision transformer, at 1.81 s a step instead of 1.07 s.
+`IDEOGRAM_PRECISION=bf16` for the full-precision transformer, at 1.81 s a step instead of 1.07 s.
 
 ![The same prompt and seed with the FP8 transformer (left) and BF16 (right)](docs/fp8-vs-bf16.jpg)
 
@@ -69,22 +69,16 @@ pinned weights plus the system. Measured on an RTX 5060 Ti 16 GB.
 ## Quick start
 
 Accept the license on the [model page](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev), then download the
-weights with the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) and build the image once.
+weights with the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) and start the server with
+Docker Compose. The first start builds the image.
 
 ```sh
+git clone https://github.com/go-wombat/ideogram-serve-fast && cd ideogram-serve-fast
 hf download ideogram-ai/Ideogram-4.6-dev --exclude 'magic_prompt_lora/*' --local-dir models/ideogram-4.6-dev
-docker build -t ideogram-serve-fast .
+docker compose -f docker/compose.yaml up -d --build
 ```
 
-Start the server on localhost:
-
-```sh
-docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
-  -v "$PWD/models/ideogram-4.6-dev:/models/ideogram-4.6-dev:ro" \
-  ideogram-serve-fast
-```
-
-In another terminal, call it the way you call [Ideogram's API](https://developer.ideogram.ai/api-reference/images/generate/ideogram-4-6):
+Call it the way you call [Ideogram's API](https://developer.ideogram.ai/api-reference/images/generate/ideogram-4-6):
 
 ```sh
 curl -s http://127.0.0.1:8080/v2/image/generate/ideogram-4-6 \
@@ -94,82 +88,89 @@ curl -s http://127.0.0.1:8080/v2/image/generate/ideogram-4-6 \
 
 ```json
 {"generation_kind": "sampling", "generation_id": "-yAw7YrqlTchij2hT2ZZYQ", "seed": 1, "data": [{"prompt": "A vintage travel poster…",
- "resolution": "1024x1024", "is_image_safe": true, "seed": 1, "url": "http://127.0.0.1:8080/v2/images/QO70FbBbrD-78Ldg0SU9Tg.png"}]}
+ "resolution": "1024x1024", "is_image_safe": true, "seed": 1, "url": "http://127.0.0.1:8080/api/images/ephemeral/QO70FbBbrD-78Ldg0SU9Tg.png"}]}
 ```
 
-Edit a picture. Add `-F mask=@mask.png` to change only its black area:
+Edit a picture:
 
 ```sh
 curl -s http://127.0.0.1:8080/v2/image/generate/ideogram-4-6 \
-  -F 'prompt=Make it night time, with a full moon over the trees' -F images=@photo.png
+  -F 'prompt=Make it night time, with a full moon over the trees' -F images=@photo.png -F size=source
 ```
 
-Or get the file directly:
+Or change only the black area of a mask, and keep the rest of the picture as it was:
 
 ```sh
-curl -s http://127.0.0.1:8080/generate -H 'Content-Type: application/json' \
-  -d '{"prompt": "A watercolor fox asleep under a snowy pine", "seed": 1}' -o fox.png
+curl -s http://127.0.0.1:8080/v2/image/precise-edit/ideogram-4-6 \
+  -F 'prompt=Put a red scarf on the fox' -F image=@photo.png -F mask=@mask.png
 ```
 
 Or skip the server and write a file:
 
 ```sh
-docker run --rm --gpus all -v "$PWD/models/ideogram-4.6-dev:/models/ideogram-4.6-dev:ro" -v "$PWD:/work" -w /work \
-  ideogram-serve-fast generate --prompt "A watercolor fox asleep under a snowy pine" --out fox.png
+docker compose -f docker/compose.yaml run --rm -v "$PWD:/work" -w /work ideogram \
+  generate --prompt "A watercolor fox asleep under a snowy pine" --out fox.png
 ```
 
 ## API
 
-The main endpoint follows Ideogram's hosted API for 4.6: same path, fields, response and `Api-Key` header. Existing
-clients only change the base URL.
+The endpoints follow Ideogram's hosted API for 4.6: same paths, fields, defaults, limits, responses, errors and
+`Api-Key` header. Existing clients only change the base URL.
 
 | Endpoint | Description |
 | --- | --- |
-| `POST /v2/image/generate/ideogram-4-6` | Generate or edit images. Multipart form, or JSON with base64 images. |
+| `POST /v2/image/generate/ideogram-4-6` | Text to image, or an edit of up to 5 `images` with an optional `mask`. Multipart form, or JSON with base64 images. |
+| `POST /v2/image/precise-edit/ideogram-4-6` | Edit one `image` inside a `mask` or a `context_window`, with up to 4 `reference_images`. The output keeps the input's size. |
 | `GET /v2/generations/{generation_id}` | Status and result of an `async` request. |
-| `GET /v2/images/{id}` | The files the `url` fields point to. The newest 512 MiB stay in memory. |
-| `POST /generate` | JSON in, the image file out. |
+| `GET /api/images/ephemeral/{id}.png` | The files the `url` fields point to. The newest 512 MiB stay in memory. |
 | `GET /health` | Status and active settings. |
 
-| Field | Default | What it does |
-| --- | --- | --- |
-| `prompt` | required | Text or an Ideogram JSON caption. With images, the edit instruction. |
-| `images` | none | Up to 5 PNG, JPEG or WebP files, 25 MB each. The first one is edited; the rest are references. |
-| `mask` | none | Black where the first image may change, white where it stays. Same size as the first image. |
-| `size` | `auto` | `WIDTHxHEIGHT` in multiples of 32, `auto_2k`, `auto_4k` or `source`. `auto` is 1024×1024, or the first image's size up to 2048×2048. |
-| `seed` | random | Image *i* uses `seed + i`. |
-| `num_images` | `1` | 1 to 8. The prompt and images are encoded once for all of them. |
-| `quality` | `medium` | Sampling steps: `very_low` 6, `low` 8, `medium` 12, `high` 20. |
-| `async` | `false` | Return the `generation_id` at once and poll `GET /v2/generations/{generation_id}`. |
-| `magic_prompt` | `auto` | `auto` and `off` use the prompt as written. `on` is not available yet. |
-| `background` | `auto` | `auto` or `opaque`. The model draws no transparency. |
-| `steps`, `format`, `snapback` | `12`, `png`, `true` | Extensions: exact step count, `png`, `jpeg` or `webp`, and restoring pixels an edit did not change. |
+How the fields map onto the open model:
 
-`?dry_run=true` validates a request without running it. `webhook_url` and `enable_copyright_detection` are not
-supported. Past `--max-queue` waiting requests, the server answers 429 with `reject_reason: inflight_limit`.
-The mask is applied to the output: the model does not see it yet, so a change can stop sharply at its edge.
+| Field | Here |
+| --- | --- |
+| `quality` | Sampling steps: `very_low` 6, `low` 8, `medium` 12 (default, the model's own preset), `high` 20. |
+| `size` | `auto` is 2K: 2048×2048, or the first image's aspect ratio at that area. `auto_4k`, `source` and `WIDTHxHEIGHT` in multiples of 32 work as documented. |
+| `num_images` | 1 to 8, seeds `seed`, `seed + 1`, … The prompt and images are encoded once for all of them. |
+| `async`, `?dry_run=true` | As documented. A dry run returns a `price_quote` of 0. |
+| `magic_prompt` | `auto` and `off` use the prompt as written; `on` answers 400 for now. |
+| `background` | `auto` or `opaque`. The model draws no transparency. |
+| `enable_copyright_detection`, `webhook_url` | Not available: `true` or a URL answers 400. |
 
-`POST /generate` takes JSON with `prompt`, `width` and `height` (multiples of 16), `seed` (`0`), `steps`, `images`
-(base64), `snapback` and `format`. Add `"response": "json"` to get the image as base64 with timings.
-
-The server runs one request at a time and queues the rest.
+The server runs one request at a time. Past `--max-queue` waiting requests it answers 429 with
+`reject_reason: inflight_limit` and `Retry-After`. A mask is applied to the output: the model does not see it yet, so
+a change can stop sharply at its edge.
 
 ## Options
 
-Pass a command and flags after the Docker image name. The default command is `serve`.
+Set options as `IDEOGRAM_*` variables in a `.env` file next to the compose file (or in the shell), or as flags after
+the command. `GET /health` shows the active ones.
 
-| Flag | Default | What it does |
+| Variable | Flag | Default | What it does |
+| --- | --- | --- | --- |
+| `IDEOGRAM_MEMORY` | `--memory` | `auto` | Where the weights live; see [Memory modes](#memory-modes). |
+| `IDEOGRAM_RAM_LAYERS` | `--ram-layers` | the mode's | Transformer layers kept in RAM, 0 to 34, instead of the mode's number. |
+| `IDEOGRAM_VRAM_MIB` | `--vram-mib` | free memory | GPU memory `auto` may plan for, to leave room for other programs. |
+| `IDEOGRAM_PRECISION` | `--precision` | `auto` | Transformer weights: `fp8` on RTX 50 and RTX PRO Blackwell, `bf16` elsewhere. |
+| `IDEOGRAM_TEXT_PRECISION` | `--text-precision` | `bf16` | Text encoder weights, `bf16` or `fp8` (Blackwell, half the RAM). |
+| `IDEOGRAM_API_KEY` | `--api-key` | none | Require this `Api-Key` header. |
+| `IDEOGRAM_PUBLIC_URL` | `--public-url` | the request's host | Base of the returned image URLs, for servers behind a proxy. |
+| `IDEOGRAM_MAX_QUEUE` | `--max-queue` | `16` | Requests waiting or running before 429. |
+| `IDEOGRAM_KEEP_IMAGES_MIB` | `--keep-images-mib` | `512` | Memory for the generated images behind the `url` fields. |
+| `IDEOGRAM_GPU` | `--device` | `0` | GPU to use. |
+| `IDEOGRAM_MODEL` | `--model` | `ideogram-4.6-dev` | Checkpoint folder under `models/` (the flag takes a path). |
+
+### Memory modes
+
+| Mode | Text encoder | Transformer |
 | --- | --- | --- |
-| `--memory` | `stream` | `stream` keeps transformer layers in pinned RAM and streams them. `gpu` keeps them on the GPU: faster below 1024×1024, about 8 GiB more VRAM. |
-| `--dit` | `fp8` | Transformer precision, `fp8` or `bf16`. |
-| `--text` | `bf16` | Text encoder weights, `bf16` or `fp8`. |
-| `--device` | `0` | GPU index. |
-| `--listen` | `0.0.0.0:8080` | Address for `serve`. |
-| `--api-key` | none | Require this `Api-Key` header. Also read from `IDEOGRAM_API_KEY`. |
-| `--public-url` | the request's host | Base of the returned image URLs, for servers behind a proxy. |
-| `--max-queue` | `16` | Requests waiting or running before 429. |
-| `--keep-images-mib` | `512` | Memory for the generated images behind the `url` fields. |
-| `--model` | `/models/ideogram-4.6-dev` | Checkpoint directory. |
+| `gpu` | GPU | GPU |
+| `fast` | RAM | GPU |
+| `balanced` | RAM | half the layers in RAM |
+| `minimal` | RAM | RAM |
+| `auto` | the fastest mode that fits, with room for a 2048×2048 request | |
+
+Weights in RAM are pinned and stream to the GPU while the previous layer computes. Every mode draws the same image.
 
 Other commands: `generate`, `bench` (timings and memory as JSON lines), `selftest` (kernel checks, no model needed) and
 `kbench` (times each operation of one transformer block). `help` prints them all.

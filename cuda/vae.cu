@@ -1,5 +1,6 @@
 // Autoencoder kernels (Flux2 KL VAE), NHWC BF16. Copyright 2026 Go Wombat. Apache-2.0.
 #include "common.cuh"
+#include <algorithm>
 #include <cutlass/cutlass.h>
 #include <cutlass/conv/conv2d_problem_size.h>
 #include <cutlass/conv/conv3d_problem_size.h>
@@ -21,14 +22,16 @@ using ConvKernel = typename cutlass::conv::kernel::DefaultConv2dFprop<
                                                  cutlass::epilogue::thread::ScaleType::NoBetaScaling>,
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 4, cutlass::arch::OpMultiplyAdd, Algo>::Kernel;
 
+// One image (n = 1), output rows from a band of input rows: pad_t and pad_b zero rows above and below the band,
+// pad zero columns on each side.
 template <cutlass::conv::IteratorAlgorithm Algo>
-static int conv_run(int n, int h, int w, int c, int k, int r, int pad, int stride, const void *x, const void *wt,
-                    const void *cptr, int c_is_bias, void *y, void *work, size_t bytes, cudaStream_t s) {
+static int conv_run(int h, int w, int c, int k, int r, int pad_t, int pad_b, int pad, int stride, const void *x,
+                    const void *wt, const void *cptr, int c_is_bias, void *y, void *work, size_t bytes, cudaStream_t s) {
     using Conv = cutlass::conv::device::ImplicitGemmConvolution<ConvKernel<Algo>>;
-    cutlass::conv::Conv2dProblemSize p({n, h, w, c}, {k, r, r, c}, {pad, pad, pad, pad}, {stride, stride}, {1, 1},
+    cutlass::conv::Conv2dProblemSize p({1, h, w, c}, {k, r, r, c}, {pad_t, pad_b, pad, pad}, {stride, stride}, {1, 1},
                                        cutlass::conv::Mode::kCrossCorrelation, 1);
     auto out = p.output_extent();
-    cutlass::TensorRef<CB, NHWC> a((CB *)x, NHWC::packed({n, h, w, c}));
+    cutlass::TensorRef<CB, NHWC> a((CB *)x, NHWC::packed({1, h, w, c}));
     cutlass::TensorRef<CB, NHWC> b((CB *)wt, NHWC::packed({k, r, r, c}));
     cutlass::TensorRef<CB, NHWC> cc((CB *)cptr, c_is_bias ? NHWC::Stride(0) : NHWC::packed(out).stride());
     cutlass::TensorRef<CB, NHWC> d((CB *)y, NHWC::packed(out));
@@ -42,14 +45,37 @@ static int conv_run(int n, int h, int w, int c, int k, int r, int pad, int strid
     return int(status);
 }
 
-// Square kernels r x r, symmetric padding. Channels must be multiples of 8.
+// Square kernels r x r, symmetric padding, one image (n = 1). Channels must be multiples of 8. CUTLASS addresses
+// a tensor with 32-bit byte offsets, so large images run in bands of output rows, each reading its input rows
+// plus the halo (zero rows past the image edges), with input and output bands under 1 GiB.
+// `rows`: output rows per band, 0 to pick them (the self-test forces small bands).
+extern "C" int ig_conv2d_rows(int rows, int h, int w, int c, int k, int r, int pad, int stride, const void *x,
+                              const void *wt, const void *cptr, int c_is_bias, void *y, void *work, size_t bytes,
+                              cudaStream_t s) {
+    int oh = (h + 2 * pad - r) / stride + 1, ow = (w + 2 * pad - r) / stride + 1;
+    long row = std::max(long(ow) * k, long(stride) * w * c);
+    if (rows <= 0) rows = int(std::max(1L, std::min(long(oh), (1L << 29) / row - r)));
+    for (int o0 = 0; o0 < oh; o0 += rows) {
+        int o1 = std::min(oh, o0 + rows);
+        int i0 = o0 * stride - pad, i1 = (o1 - 1) * stride - pad + r;
+        int lo = std::max(i0, 0), hi = std::min(i1, h);
+        const CB *xb = (const CB *)x + long(lo) * w * c;
+        CB *yb = (CB *)y + long(o0) * ow * k;
+        const CB *cb = c_is_bias ? (const CB *)cptr : (const CB *)cptr + long(o0) * ow * k;
+        int status = c % 32 == 0
+            ? conv_run<cutlass::conv::IteratorAlgorithm::kOptimized>(hi - lo, w, c, k, r, lo - i0, i1 - hi, pad, stride,
+                                                                     xb, wt, cb, c_is_bias, yb, work, bytes, s)
+            : conv_run<cutlass::conv::IteratorAlgorithm::kAnalytic>(hi - lo, w, c, k, r, lo - i0, i1 - hi, pad, stride,
+                                                                    xb, wt, cb, c_is_bias, yb, work, bytes, s);
+        if (status) return status;
+    }
+    return 0;
+}
+
 extern "C" int ig_conv2d(int n, int h, int w, int c, int k, int r, int pad, int stride, const void *x, const void *wt,
                          const void *cptr, int c_is_bias, void *y, void *work, size_t bytes, cudaStream_t s) {
-    if (c % 32 == 0)
-        return conv_run<cutlass::conv::IteratorAlgorithm::kOptimized>(n, h, w, c, k, r, pad, stride, x, wt, cptr,
-                                                                      c_is_bias, y, work, bytes, s);
-    return conv_run<cutlass::conv::IteratorAlgorithm::kAnalytic>(n, h, w, c, k, r, pad, stride, x, wt, cptr, c_is_bias,
-                                                                 y, work, bytes, s);
+    if (n != 1) return -3;
+    return ig_conv2d_rows(0, h, w, c, k, r, pad, stride, x, wt, cptr, c_is_bias, y, work, bytes, s);
 }
 
 // GroupNorm (32 groups) statistics: per (group, chunk of pixels) partial sums in FP32.

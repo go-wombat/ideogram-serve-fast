@@ -16,11 +16,11 @@ run() { # name gpu args...
   kill $POLL
   echo "$NAME peak MiB: $(sort -t, -k3 -n $OUT/vram-$NAME.csv | tail -1)"
 }
-mkdir -p $OUT/stream $OUT/gpu $OUT/textfp8 $OUT/gpu1
-run stream 0 --sizes 512x512,1024x1024,1536x1536
-run gpu 0 --memory gpu --sizes 512x512,1024x1024,1536x1536
-run textfp8 0 --text fp8 --sizes 1024x1024
-run gpu1 1 --sizes 1024x1024
+mkdir -p $OUT/minimal $OUT/fast $OUT/textfp8 $OUT/gpu1
+run minimal 0 --memory minimal --sizes 512x512,1024x1024,1536x1536
+run fast 0 --memory fast --sizes 512x512,1024x1024,1536x1536
+run textfp8 0 --memory minimal --text-precision fp8 --sizes 1024x1024
+run gpu1 1 --memory minimal --sizes 1024x1024
 docker run --rm -v "$PWD:/src" -w /src $DEV ./target/release/ideogram-serve compare \
-  --a $OUT/stream/fp8-stream-p0-1024x1024-seed1-run0.png --b $OUT/textfp8/fp8-stream-p0-1024x1024-seed1-run0.png 2>/dev/null | grep psnr | tee $OUT/compare-textfp8.json
+  --a $OUT/minimal/Fp8-ram34-p0-1024x1024-seed1-run0.png --b $OUT/textfp8/Fp8-ram34-p0-1024x1024-seed1-run0.png 2>/dev/null | grep psnr | tee $OUT/compare-textfp8.json
 echo done $OUT

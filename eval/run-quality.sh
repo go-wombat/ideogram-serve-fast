@@ -12,7 +12,7 @@ for DIT in fp8 bf16; do
   nvidia-smi --query-gpu=timestamp,index,memory.used --format=csv,noheader,nounits -lms 200 -i 0 > $OUT/vram-$DIT.csv &
   POLL=$!
   docker run --rm --gpus "\"device=0\"" -v "$PWD:/src" -v "$MODEL:/models/ideogram-4.6-dev:ro" -w /src $DEV \
-    ./target/release/ideogram-serve bench --dit $DIT --prompts eval/prompts.txt --sizes 1024x1024 --runs 1 --seed 1 \
+    ./target/release/ideogram-serve bench --precision $DIT --prompts eval/prompts.txt --sizes 1024x1024 --runs 1 --seed 1 \
     --log $OUT/bench.jsonl --out-dir $OUT 2>&1 | grep -v "^==\|^$\|CUDA Version\|Copyright\|license\|NVIDIA Deep\|By pulling\|A copy of\|governed\|terms and"
   kill $POLL
   echo "$DIT peak MiB: $(sort -t, -k3 -n $OUT/vram-$DIT.csv | tail -1)"

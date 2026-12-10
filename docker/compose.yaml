@@ -1,0 +1,30 @@
+# docker compose -f docker/compose.yaml up -d --build
+# Settings: IDEOGRAM_* variables in .env or the shell; GET /health shows the active ones.
+services:
+  ideogram:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ${IDEOGRAM_IMAGE:-wombat/ideogram-serve-fast:current}
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      IDEOGRAM_MEMORY: "${IDEOGRAM_MEMORY:-auto}"
+      IDEOGRAM_RAM_LAYERS: "${IDEOGRAM_RAM_LAYERS:-}"
+      IDEOGRAM_VRAM_MIB: "${IDEOGRAM_VRAM_MIB:-0}"
+      IDEOGRAM_PRECISION: "${IDEOGRAM_PRECISION:-auto}"
+      IDEOGRAM_TEXT_PRECISION: "${IDEOGRAM_TEXT_PRECISION:-bf16}"
+      IDEOGRAM_API_KEY: "${IDEOGRAM_API_KEY:-}"
+      IDEOGRAM_PUBLIC_URL: "${IDEOGRAM_PUBLIC_URL:-}"
+      IDEOGRAM_MAX_QUEUE: "${IDEOGRAM_MAX_QUEUE:-16}"
+      IDEOGRAM_KEEP_IMAGES_MIB: "${IDEOGRAM_KEEP_IMAGES_MIB:-512}"
+    volumes:
+      - ../models/${IDEOGRAM_MODEL:-ideogram-4.6-dev}:/models/ideogram-4.6-dev:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${IDEOGRAM_GPU:-0}"]
+              capabilities: [gpu]
+    restart: unless-stopped

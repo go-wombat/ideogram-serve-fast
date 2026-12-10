@@ -31,6 +31,11 @@ struct At {
     kn: usize,
 }
 
+/// Bytes of one layer's blob in this format.
+pub fn layer_bytes(fmt: Format) -> usize {
+    plan(fmt).1
+}
+
 fn plan(fmt: Format) -> (At, usize) {
     let mut p = Plan::default();
     let at = At {
@@ -55,7 +60,7 @@ pub struct TextEncoder {
 }
 
 impl TextEncoder {
-    pub fn load(model: &Path, fmt: Format, resident: bool) -> Result<TextEncoder> {
+    pub fn load(model: &Path, fmt: Format, ram_layers: usize) -> Result<TextEncoder> {
         let tok = tokenizers::Tokenizer::from_file(model.join("tokenizer/tokenizer.json"))
             .map_err(|e| format!("tokenizer: {e}"))?;
         let store = Arc::new(Store::open_dir(&model.join("text_encoder"))?);
@@ -77,7 +82,7 @@ impl TextEncoder {
             Ok(())
         })?;
         store.info("language_model.embed_tokens.weight")?;
-        Ok(TextEncoder { tok, store, at, stack: Stack::new(host, resident)?, fmt })
+        Ok(TextEncoder { tok, store, at, stack: Stack::new(host, ram_layers)?, fmt })
     }
 
     /// Chat-formatted token ids. Text-to-image prompts end with the assistant turn opened; prompts
@@ -166,7 +171,11 @@ impl TextEncoder {
     }
 
     pub fn host_bytes(&self) -> usize {
-        self.stack.layer_bytes * LAYERS
+        self.stack.host_bytes()
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.stack.device_bytes()
     }
 }
 

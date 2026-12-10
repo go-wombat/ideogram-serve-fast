@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn cudaEventSynchronize(event: Event) -> i32;
     fn cudaEventElapsedTime(ms: *mut f32, start: Event, end: Event) -> i32;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+    fn cudaDeviceGetAttribute(value: *mut i32, attr: i32, device: i32) -> i32;
     fn cudaGetErrorString(code: i32) -> *const std::ffi::c_char;
     fn cudaDeviceSynchronize() -> i32;
 
@@ -59,6 +60,8 @@ unsafe extern "C" {
     pub fn ig_attention_text(qkv: P, out: M, n: i32, q_heads: i32, kv_heads: i32, s: Stream) -> i32;
     pub fn ig_conv2d(n: i32, h: i32, w: i32, c: i32, k: i32, r: i32, pad: i32, stride: i32, x: P, wt: P, cptr: P,
                      c_is_bias: i32, y: M, work: M, bytes: usize, s: Stream) -> i32;
+    pub fn ig_conv2d_rows(rows: i32, h: i32, w: i32, c: i32, k: i32, r: i32, pad: i32, stride: i32, x: P, wt: P,
+                          cptr: P, c_is_bias: i32, y: M, work: M, bytes: usize, s: Stream) -> i32;
     pub fn ig_group_norm(pixels: i64, c: i32, x: P, gamma: P, beta: P, silu: i32, eps: f32, part: *mut f32,
                          stats: *mut f32, y: M, s: Stream) -> i32;
     pub fn ig_upsample2(n: i32, h: i32, w: i32, c: i32, x: P, y: M, s: Stream) -> i32;
@@ -99,6 +102,14 @@ macro_rules! ck {
 pub fn set_device(device: i32) -> Result<()> {
     ck!(cudaSetDevice(device));
     Ok(())
+}
+
+/// The device's compute capability, e.g. (12, 0) for RTX 50 and RTX PRO Blackwell.
+pub fn compute_capability(device: i32) -> Result<(i32, i32)> {
+    let (mut major, mut minor) = (0, 0);
+    ck!(cudaDeviceGetAttribute(&mut major, 75, device));
+    ck!(cudaDeviceGetAttribute(&mut minor, 76, device));
+    Ok((major, minor))
 }
 
 pub fn mem_info() -> (usize, usize) {

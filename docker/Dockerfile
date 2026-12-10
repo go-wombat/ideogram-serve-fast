@@ -1,6 +1,7 @@
 # Images:
-#   docker build -t ideogram-serve .              runtime image: the server binary on CUDA runtime libraries
-#   docker build --target dev -t ideo-dev .       toolchain only (CUDA devel, Rust, CUTLASS), for development
+#   docker compose -f docker/compose.yaml up -d --build      builds this image and starts the server
+#   docker build -f docker/Dockerfile -t ideogram-serve-fast .                     the runtime image alone
+#   docker build -f docker/Dockerfile --target dev -t ideo-dev .   toolchain only (CUDA devel, Rust, CUTLASS)
 ARG CUDA=13.5.0
 
 FROM rust:1.100.1-bookworm AS rust

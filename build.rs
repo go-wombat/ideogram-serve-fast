@@ -4,8 +4,10 @@ use std::{env, path::PathBuf, process::Command, thread};
 fn main() {
     let cutlass = PathBuf::from(env::var_os("CUTLASS").expect("Set CUTLASS to the CUTLASS checkout"));
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    // IG_ARCH picks the GPU code; the FP8 CUTLASS kernels need an "a" architecture (sm_120a).
-    let arch = env::var("IG_ARCH").unwrap_or_else(|_| "120a".into());
+    // IG_ARCH lists the GPUs to build for (Ampere to Blackwell by default; e.g. IG_ARCH=120 for one). The FP8
+    // CUTLASS kernels in gemm.cu need the "a" architecture sm_120a and are built for it alone; other GPUs use
+    // the BF16 path.
+    let archs = env::var("IG_ARCH").unwrap_or_else(|_| "80,86,89,90,100,120".into());
     println!("cargo:rerun-if-env-changed=IG_ARCH");
     println!("cargo:rerun-if-env-changed=IG_PTXAS_VERBOSE");
     println!("cargo:rerun-if-changed=cuda/common.cuh");
@@ -16,11 +18,15 @@ fn main() {
             println!("cargo:rerun-if-changed=cuda/{source}");
             let obj = out.join(format!("{source}.o"));
             let cutlass = cutlass.clone();
-            let arch = arch.clone();
+            let gencode: Vec<String> = if *source == "gemm.cu" {
+                vec!["-gencode=arch=compute_120a,code=sm_120a".into()]
+            } else {
+                archs.split(',').map(|a| format!("-gencode=arch=compute_{a},code=sm_{a}", a = a.trim())).collect()
+            };
             thread::spawn(move || {
                 let mut nvcc = Command::new("nvcc");
-                nvcc.arg(format!("-gencode=arch=compute_{arch},code=sm_{arch}"))
-                    .args(["-std=c++17", "-O3", "--expt-relaxed-constexpr", "-Xcompiler=-fPIC", "-I"])
+                nvcc.args(&gencode)
+                    .args(["--threads", "0", "-std=c++17", "-O3", "--expt-relaxed-constexpr", "-Xcompiler=-fPIC", "-I"])
                     .arg(cutlass.join("include"))
                     .arg("-I")
                     .arg(cutlass.join("tools/util/include"));

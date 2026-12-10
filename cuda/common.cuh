@@ -80,9 +80,14 @@ __device__ __forceinline__ void copy_commit() { asm volatile("cp.async.commit_gr
 template <int N>
 __device__ __forceinline__ void copy_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N)); }
 
-// Two FP32 values to a packed pair of E4M3 bytes (low byte = lo), saturating.
+// Two FP32 values to a packed pair of E4M3 bytes (low byte = lo), saturating. One instruction from SM89 on; the
+// FP8 paths run on SM120 only, so older targets just need it to compile.
 __device__ __forceinline__ unsigned short e4m3x2(float lo, float hi) {
+#if __CUDA_ARCH__ >= 890
     unsigned short bits;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(bits) : "f"(hi), "f"(lo));
     return bits;
+#else
+    return __nv_cvt_float2_to_fp8x2(make_float2(lo, hi), __NV_SATFINITE, __NV_E4M3);
+#endif
 }

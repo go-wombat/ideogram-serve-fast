@@ -2,15 +2,23 @@
 
 ## Unreleased
 
-- **Ideogram's API**: `POST /v2/image/generate/ideogram-4-6` takes the hosted API's multipart or JSON fields
-  (`prompt`, `images`, `mask`, `size`, `seed`, `num_images`, `quality`, `async`, …) and answers in its format, with
-  image URLs served by `GET /v2/images/{id}`. `async` requests poll `GET /v2/generations/{id}`. Optional `Api-Key`
-  check (`--api-key`) and 429 past `--max-queue`.
-- `num_images`: up to 8 images per request, the prompt encoded once (512×512: 9.3 s for the first image, 8.2 s for
-  each next one).
-- Masks keep the white area of the first image.
-- `generate --num-images N` writes FILE.png, FILE-1.png, …
-- `eval/run-ideogram-api.sh` checks every endpoint and error status.
+- **Ideogram's API map for 4.6.** `POST /v2/image/generate/ideogram-4-6` and `POST /v2/image/precise-edit/ideogram-4-6`
+  take the hosted API's fields, defaults and limits and answer in its format, errors included. `async` requests poll
+  `GET /v2/generations/{id}`; image URLs live at `/api/images/ephemeral/{id}.png`; `?dry_run=true` returns a price
+  quote. Optional `Api-Key` check, and 429 with `reject_reason: inflight_limit` past `--max-queue`. The extensions
+  of the first version (`POST /generate`, the `steps`, `format` and `snapback` fields) are gone.
+- **Memory modes**: `--memory auto|gpu|fast|balanced|minimal`, plus `--ram-layers N` and `--vram-mib N`. `auto`, the
+  default, keeps as many weights on the GPU as fit next to what a 2048×2048 request needs. Every mode draws the same
+  image.
+- Every option is also an `IDEOGRAM_*` environment variable. `docker/compose.yaml` builds the image and starts the
+  server. `--precision` and `--text-precision` replace `--dit` and `--text`.
+- **Ampere to Blackwell**: kernels for sm_80, 86, 89, 90, 100 and 120. The FP8 transformer runs on RTX 50 and RTX PRO
+  Blackwell GPUs, BF16 on the others.
+- VAE convolutions run in bands of rows, so 2048×2048 and larger images decode; they stopped with CUTLASS status 1004
+  before.
+- `num_images` up to 8 with the prompt encoded once; masks keep the white area of the first image;
+  `generate --num-images N`.
+- `eval/run-ideogram-api.sh` checks every endpoint and error status, `eval/run-vram.sh` every memory mode.
 
 ## 0.1.0 — 2026-12-09
 

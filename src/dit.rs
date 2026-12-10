@@ -34,6 +34,11 @@ struct At {
     nk: usize,
 }
 
+/// Bytes of one layer's blob in this format.
+pub fn layer_bytes(fmt: Format) -> usize {
+    plan(fmt).1
+}
+
 fn plan(fmt: Format) -> (At, usize) {
     let mut p = Plan::default();
     let at = At {
@@ -91,7 +96,7 @@ impl Run {
 }
 
 impl Dit {
-    pub fn load(model: &Path, fmt: Format, resident: bool, ctx: &Ctx) -> Result<Dit> {
+    pub fn load(model: &Path, fmt: Format, ram_layers: usize, ctx: &Ctx) -> Result<Dit> {
         let store = Arc::new(Store::open_dir(&model.join("transformer"))?);
         let (at, size) = plan(fmt);
         let host = stack::build(LAYERS, size, |l, blob| {
@@ -124,7 +129,7 @@ impl Dit {
         let dit = Dit {
             fmt,
             at,
-            stack: Stack::new(host, resident)?,
+            stack: Stack::new(host, ram_layers)?,
             input_w: up("input_proj.weight", &[DIM, LATENT])?,
             input_b: up("input_proj.bias", &[DIM])?,
             final_w: up("final_layer.linear.weight", &[LATENT, DIM])?,
@@ -143,7 +148,11 @@ impl Dit {
     }
 
     pub fn host_bytes(&self) -> usize {
-        self.stack.layer_bytes * LAYERS + self.llm_w.bytes
+        self.stack.host_bytes() + self.llm_w.bytes
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.stack.device_bytes()
     }
 
     /// Set up a generation: project the text features and reference latents (n_ref x 512 FP32) into

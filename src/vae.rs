@@ -207,9 +207,14 @@ impl Net<'_> {
         let (oh, ow) = ((h + 2 * pad - 3) / stride + 1, (w + 2 * pad - 3) / stride + 1);
         let y = Dev::temp(oh * ow * k * 2, s)?;
         let work = &self.ctx.work;
-        ck!(cuda::ig_conv2d(1, h as i32, w as i32, c as i32, k as i32, 3, pad as i32, stride as i32, x.ptr,
+        let status = unsafe {
+            cuda::ig_conv2d(1, h as i32, w as i32, c as i32, k as i32, 3, pad as i32, stride as i32, x.ptr,
                             self.p(&format!("{name}.weight"))?, self.p(&format!("{name}.bias"))?, 1, y.ptr, work.ptr,
-                            work.bytes, s));
+                            work.bytes, s)
+        };
+        if status != 0 {
+            return Err(format!("VAE convolution {name} ({h}x{w}x{c} -> {k}, pad {pad}, stride {stride}): status {status}"));
+        }
         Ok(y)
     }
 
