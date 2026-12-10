@@ -5,7 +5,7 @@ use crate::{
     cuda::{self, Dev, Event, Lt, Pinned, Result, Stream},
     host::{self, bf16_at},
 };
-use std::ffi::c_void;
+use std::{cell::RefCell, ffi::c_void};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -141,6 +141,8 @@ pub struct Ctx {
     pub s: Stream,
     pub lt: Lt,
     pub work: Dev,
+    /// Unit block scales (bytes 0x7f, 2^0) for the MXFP8 GEMM kernels, grown on demand.
+    ones: RefCell<Dev>,
 }
 
 // CUDA handles may be used from any thread (each thread sets its device first).
@@ -150,7 +152,7 @@ pub const WORKSPACE: usize = 64 << 20;
 
 impl Ctx {
     pub fn new() -> Result<Ctx> {
-        Ok(Ctx { s: cuda::stream()?, lt: cuda::lt()?, work: Dev::new(WORKSPACE)? })
+        Ok(Ctx { s: cuda::stream()?, lt: cuda::lt()?, work: Dev::new(WORKSPACE)?, ones: RefCell::new(Dev::new(0)?) })
     }
 
     /// y[m x n] (row stride ldy) = x[m x k] (row stride ldx) * W^T (+ bias); W is BF16 n x k.
@@ -164,8 +166,16 @@ impl Ctx {
     /// y = x * W^T with E4M3 rows x (scales xs) and E4M3 weights (scales ws).
     pub fn gemm_fp8(&self, m: usize, xq: *const c_void, xs: *const f32, w: *const c_void, ws: *const f32, n: usize,
                     k: usize, y: *mut c_void, ldy: usize) -> Result<()> {
-        ck!(cuda::ig_gemm_fp8(m as i32, n as i32, k as i32, xq, w, xs, ws, y, ldy as i32, self.work.ptr,
-                              self.work.bytes, self.s));
+        // One scale byte per 32 values of K, rows padded to 128, scale columns to 4 (the SM120 block-scale layout).
+        let need = m.max(n).next_multiple_of(128) * (k / 32).next_multiple_of(4);
+        if m > 64 && self.ones.borrow().bytes < need {
+            let ones = Dev::new(need)?;
+            ones.fill(0x7f, self.s)?;
+            *self.ones.borrow_mut() = ones; // dropping the old buffer waits for the GPU (cudaFree)
+        }
+        let ones = self.ones.borrow();
+        ck!(cuda::ig_gemm_fp8(m as i32, n as i32, k as i32, xq, w, xs, ws, y, ldy as i32, ones.ptr, ones.bytes,
+                              self.work.ptr, self.work.bytes, self.s));
         Ok(())
     }
 }

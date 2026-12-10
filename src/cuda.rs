@@ -39,8 +39,8 @@ unsafe extern "C" {
     pub fn ig_lt_create(handle: *mut Lt) -> i32;
     pub fn ig_gemm_bf16(lt: Lt, m: i32, n: i32, k: i32, x: P, ldx: i32, w: P, ldw: i32, w_kn: i32, bias: P, y: M,
                         ldy: i32, out_f32: i32, alpha: f32, beta: f32, work: M, bytes: usize, s: Stream) -> i32;
-    pub fn ig_gemm_fp8(m: i32, n: i32, k: i32, x: P, w: P, xs: *const f32, ws: *const f32, y: M, ldy: i32,
-                       scratch: M, bytes: usize, s: Stream) -> i32;
+    pub fn ig_gemm_fp8(m: i32, n: i32, k: i32, x: P, w: P, xs: *const f32, ws: *const f32, y: M, ldy: i32, sf: P,
+                       sf_bytes: usize, scratch: M, bytes: usize, s: Stream) -> i32;
     pub fn ig_rms_mod(rows: i32, width: i32, x: P, gain: P, modv: *const f32, eps: f32, out_b: M, out_q: M,
                       scales: *mut f32, s: Stream) -> i32;
     pub fn ig_quant_rows(rows: i32, width: i32, x: P, out_q: M, scales: *mut f32, s: Stream) -> i32;
@@ -192,7 +192,10 @@ impl Dev {
         Ok(())
     }
     pub fn zero(&self, s: Stream) -> Result<()> {
-        ck!(cudaMemsetAsync(self.ptr, 0, self.bytes, s));
+        self.fill(0, s)
+    }
+    pub fn fill(&self, byte: u8, s: Stream) -> Result<()> {
+        ck!(cudaMemsetAsync(self.ptr, byte as i32, self.bytes, s));
         Ok(())
     }
     pub fn at(&self, offset: usize) -> M {
