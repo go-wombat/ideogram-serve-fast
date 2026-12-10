@@ -12,6 +12,8 @@ struct T {
     ctx: Ctx,
     rng: Rng,
     failed: usize,
+    /// The FP8 GEMMs are CUTLASS SM120 kernels: checked on RTX 50 and RTX PRO Blackwell only.
+    fp8: bool,
 }
 
 impl T {
@@ -52,7 +54,9 @@ fn f(v: &[u16]) -> Vec<f32> {
 
 pub fn run(device: i32) -> Result<()> {
     cuda::set_device(device)?;
-    let mut t = T { ctx: Ctx::new()?, rng: Rng::new(7), failed: 0 };
+    let (major, minor) = cuda::compute_capability(device)?;
+    let mut t = T { ctx: Ctx::new()?, rng: Rng::new(7), failed: 0, fp8: major == 12 };
+    println!("sm_{major}{minor}{}", if t.fp8 { "" } else { ": FP8 GEMM checks skipped, they need SM120" });
     e4m3(&mut t)?;
     gemms(&mut t)?;
     attention(&mut t, false)?;
@@ -119,6 +123,9 @@ fn gemms(t: &mut T) -> Result<()> {
             }
         }
         t.check(&format!("bf16 gemm {m}x{n}x{k} + bias"), &got, &want, 1e-2);
+        if !t.fp8 {
+            continue;
+        }
 
         // FP8: quantize x on the GPU (per row), w on the CPU (per output channel).
         let xq = Dev::new(m * k)?;

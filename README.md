@@ -11,25 +11,26 @@ Text to image and image editing. One Docker image. No Python or PyTorch required
 
 ## Speed
 
-On an RTX 5060 Ti 16 GB with 12 steps:
+On an RTX 5060 Ti 16 GB with 12 steps, per image, in each [memory mode](#memory-modes):
 
-| | 512×512 | 1024×1024 | 1536×1536 |
+| Mode | 512×512 | 1024×1024 | 2048×2048 |
 | --- | :---: | :---: | :---: |
-| `minimal`: transformer streamed from RAM | 9.4 s | **14.3 s** | 39.0 s |
-| `fast`: transformer on the GPU (`auto` on 16 GB) | **4.1 s** | 14.3 s | 39.0 s |
-| Edit with one reference image | — | 19.4 s | — |
+| `fast` (`auto` on 16 GB) | **4.1 s** | **14.3 s** | **88.4 s** |
+| `balanced` | 5.3 s | 14.3 s | 88.5 s |
+| `minimal` | 9.4 s | 14.4 s | 88.6 s |
 
 From 1024×1024 up, streaming the transformer costs nothing: each 254 MB layer crosses PCIe in 20 ms while the
-previous one computes for 31 ms. One step takes 1.07 s at 1024×1024.
+previous one computes for 31 ms. One step takes 1.07 s at 1024×1024. An edit of a 1024×1024 image takes 18.6 s.
 
 ## GPU memory
 
 Whole-process VRAM as `nvidia-smi` reports it:
 
-| | 512×512 | 1024×1024 | 1536×1536 |
+| Mode | 512×512 | 1024×1024 | 2048×2048 |
 | --- | :---: | :---: | :---: |
-| `minimal`: transformer streamed from RAM | **1,056 MiB** | **1,698 MiB** | 3,306 MiB |
-| `fast`: transformer on the GPU (`auto` on 16 GB) | 9,338 MiB | 9,980 MiB | 11,588 MiB |
+| `fast` (`auto` on 16 GB) | 9,352 MiB | 9,994 MiB | 13,788 MiB |
+| `balanced` | 5,204 MiB | 5,846 MiB | 9,640 MiB |
+| `minimal` | **1,056 MiB** | **1,698 MiB** | **5,492 MiB** |
 
 Ideogram's reference pipeline moves all 33,397 MiB of its BF16 weights to the GPU before it starts, and its FP8 and
 NF4 versions are sized for a 24 GB card. ideogram-serve-fast needs **31× less VRAM** than those weights alone at
