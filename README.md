@@ -1,11 +1,11 @@
 ![ideogram-serve-fast · Rust + CUDA · 1024² in 14 seconds · In 1.7 GiB of VRAM](docs/banner.png)
 
 A fast Rust and CUDA inference server for [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev)
-on NVIDIA Blackwell GPUs.
+on NVIDIA GPUs from Ampere to Blackwell.
 
 Text to image and image editing. One Docker image. No Python or PyTorch required.
 
-**1024×1024 in 14.3 s on a 16 GB card. [Up to 31× less VRAM.](#gpu-memory)**
+**1024×1024 in 14.3 s on a 16 GB card and in 3.1 s on an RTX 5090. [Up to 31× less VRAM.](#gpu-memory)**
 
 ![Four 1024×1024 images from ideogram-serve-fast: a travel poster, a chalkboard menu, a watercolor fox and a product shot](docs/samples.jpg)
 
@@ -39,6 +39,33 @@ NF4 versions are sized for a 24 GB card. ideogram-serve-fast needs **31× less V
 The weights wait in pinned RAM instead: 13.9 GB for the text encoder and 9.2 GB for the FP8 transformer. Pass
 `IDEOGRAM_TEXT_PRECISION=fp8` to halve the text encoder to 7 GB.
 
+## Compared with the reference pipelines
+
+Ideogram 4.6 dev's own Python pipelines, installed and run as its model card shows, next to ideogram-serve-fast on
+the same rented cards. 12 steps, the same prompt and seed, per image after a warm-up, and VRAM for the whole GPU as
+`nvidia-smi` reports it. The 80 GB cards run the official `ideogram4` pipeline with the whole model on the GPU. It
+does not fit the RTX 5090 or 4090, so they run the Diffusers pipeline with `enable_model_cpu_offload()`.
+
+| GPU | Pipeline | 1024×1024 | 2048×2048 | VRAM, 1024×1024 | VRAM, 2048×2048 |
+| --- | --- | :---: | :---: | :---: | :---: |
+| RTX 5090 32 GB | Diffusers, CPU offload | 48.1 s | 89.6 s | 21,727 MiB | 32,098 MiB |
+| | ideogram-serve-fast `auto` | **3.1 s** | **19.8 s** | 22,670 MiB | 27,554 MiB |
+| | ideogram-serve-fast `minimal` | 4.4 s | 20.4 s | **1,536 MiB** | **5,962 MiB** |
+| RTX 4090 24 GB | Diffusers, CPU offload | 39.6 s | out of memory | 21,036 MiB | |
+| | ideogram-serve-fast `auto` | **7.5 s** | **38.1 s** | 18,516 MiB | 22,312 MiB |
+| | ideogram-serve-fast `minimal` | 8.6 s | 38.3 s | **1,950 MiB** | **5,744 MiB** |
+| H100 SXM 80 GB | official `ideogram4` | 3.2 s | 28.4 s | 39,893 MiB | 56,635 MiB |
+| | ideogram-serve-fast `auto` | **2.3 s** | **16.0 s** | 31,945 MiB | 35,739 MiB |
+| | ideogram-serve-fast `minimal` | 4.1 s | 16.3 s | **2,079 MiB** | **5,873 MiB** |
+| A100 SXM 80 GB | official `ideogram4` | 7.1 s | 54.5 s | 39,681 MiB | 56,989 MiB |
+| | ideogram-serve-fast `auto` | **5.2 s** | 33.7 s | 31,313 MiB | 35,649 MiB |
+| | ideogram-serve-fast `minimal` | 9.1 s | **32.5 s** | **1,979 MiB** | **5,773 MiB** |
+
+On the RTX 5090 that is 15× faster at 1024×1024 in about the same memory, or 11× faster in 14× less. On the H100,
+`minimal` needs 2 GB where the official pipeline needs 39 GB, and at 2048×2048 it is also faster. The RTX 5090 runs
+the FP8 transformer and the other three BF16; every card drew the same image in `auto` and `minimal`. Measured on
+RunPod on 2026-12-10 with driver 595.112, torch 2.14.1+cu130, diffusers from main and transformers 5.27.0.
+
 ## Quality
 
 The FP8 transformer keeps a scale for every weight row and for every token. With the same seed it draws the same
@@ -58,14 +85,19 @@ work best.
 
 ## Supported hardware
 
-| Hardware | Support |
-| --- | :---: |
-| NVIDIA GeForce RTX 50 series | ✅ |
-| NVIDIA RTX PRO Blackwell workstation GPUs | ✅ |
-| Data center Blackwell, Hopper, Ada and older | Not yet |
+| NVIDIA GPUs | Transformer | Tested on |
+| --- | --- | --- |
+| GeForce RTX 50 series, RTX PRO Blackwell (sm_120) | FP8 | RTX 5060 Ti 16 GB, RTX 5090 |
+| Data center Blackwell (sm_100) | BF16 | not yet |
+| Hopper (sm_90) | BF16 | H100 SXM |
+| Ada (sm_89) | BF16 | RTX 4090 |
+| Ampere (sm_80, sm_86) | BF16 | A100 SXM |
 
-Linux, Docker with NVIDIA GPU support and a driver compatible with CUDA 13. The default needs 32 GB of RAM: 23 GB of
-pinned weights plus the system. Measured on an RTX 5060 Ti 16 GB.
+Turing and older are not supported. Linux, Docker with NVIDIA GPU support and a driver compatible with CUDA 13.
+
+RAM holds the weights that do not stay on the GPU, pinned. `auto` pins 14.4 GB on the 16 GB and 24 GB cards above and
+0.5 GB on the RTX 5090 and the 80 GB cards. `minimal` pins 23 GB with the FP8 transformer and 31.7 GB with BF16. Leave
+room for the system on top.
 
 ## Quick start
 
@@ -180,7 +212,7 @@ Other commands: `generate`, `bench` (timings and memory as JSON lines), `selftes
 
 - **Rust + CUDA.** Reads the published safetensors and `tokenizer.json` directly. No Python, no PyTorch.
 - **FP8 transformer.** Weights and activations in FP8 with a scale for every row and token, on CUTLASS Blackwell
-  kernels at about 100 TFLOPS on the RTX 5060 Ti.
+  kernels at about 100 TFLOPS on the RTX 5060 Ti. Other GPUs run the transformer in BF16 through cuBLASLt.
 - **Weight streaming.** The text encoder and transformer layers stay in pinned RAM and stream into two GPU slots
   while the previous layer computes.
 - **Precomputed conditioning.** The timestep embeddings and all 408 AdaLN modulations are computed once per size on

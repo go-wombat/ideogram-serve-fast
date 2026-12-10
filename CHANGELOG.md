@@ -13,7 +13,10 @@
 - Every option is also an `IDEOGRAM_*` environment variable. `docker/compose.yaml` builds the image and starts the
   server. `--precision` and `--text-precision` replace `--dit` and `--text`.
 - **Ampere to Blackwell**: kernels for sm_80, 86, 89, 90, 100 and 120. The FP8 transformer runs on RTX 50 and RTX PRO
-  Blackwell GPUs, BF16 on the others.
+  Blackwell GPUs, BF16 on the others. Tested on an RTX 5090, RTX 4090, H100 SXM and A100 SXM against the model card's
+  Python pipelines: 3.1 s for 1024×1024 on the RTX 5090 where Diffusers with CPU offload takes 48.1 s, and 2.3 s on
+  the H100 where the official pipeline takes 3.2 s. `selftest` skips the FP8 GEMM checks on GPUs before SM120, where
+  they stopped the run.
 - VAE convolutions run in bands of rows, so 2048×2048 and larger images decode; they stopped with CUTLASS status 1004
   before.
 - `num_images` up to 8 with the prompt encoded once; masks keep the white area of the first image;
