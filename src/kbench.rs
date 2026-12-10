@@ -64,13 +64,12 @@ pub fn run(device: i32, n: usize, reps: usize) -> Result<()> {
     fp8 += time("fp8 gemm qkv", g(n, 3 * DIM, DIM), &|| {
         ctx.gemm_fp8(n, xa.ptr, xs.f32(), w_qkv.ptr, ws.f32(), 3 * DIM, DIM, big.ptr, 3 * DIM)
     })?;
-    fp8 += time("qk norm + rope", 0.0, &|| {
-        ck!(cuda::ig_qk_norm_rope(ni, big.ptr, (3 * DIM) as i32, HEADS as i32, HEADS as i32, HEAD as i32, gain.ptr,
-                                  gain.ptr, cs.f32(), 1e-5, s));
-        Ok(())
-    })?;
-    fp8 += time("attention", 4.0 * (n * n) as f64 * DIM as f64, &|| {
-        ck!(cuda::ig_attention_dit(big.ptr, att.ptr, ni, HEADS as i32, s));
+    let (mut qk8, mut v8) = (0usize, 0usize);
+    unsafe { cuda::ig_attention8_bytes(ni, HEADS as i32, &mut qk8, &mut v8) };
+    let (qkb, vb) = (Dev::new(qk8)?, Dev::new(v8)?);
+    fp8 += time("attention 8-bit + qk norm, rope", 4.0 * (n * n) as f64 * DIM as f64, &|| {
+        ck!(cuda::ig_attention8(big.ptr, att.ptr, ni, HEADS as i32, gain.ptr, gain.ptr, cs.f32(), 1e-5, qkb.ptr,
+                                qkb.bytes, vb.ptr, vb.bytes, s));
         Ok(())
     })?;
     fp8 += time("quant rows", 0.0, &|| {
@@ -114,6 +113,15 @@ pub fn run(device: i32, n: usize, reps: usize) -> Result<()> {
             ctx.gemm(chunk, xa.ptr, FF, w2.ptr, DIM, FF, null(), y.ptr, DIM)
         })?);
     println!("bf16 gemms per block (estimated)   {bf:8.3} ms");
+    time("bf16: qk norm + rope", 0.0, &|| {
+        ck!(cuda::ig_qk_norm_rope(ni, big.ptr, (3 * DIM) as i32, HEADS as i32, HEADS as i32, HEAD as i32, gain.ptr,
+                                  gain.ptr, cs.f32(), 1e-5, s));
+        Ok(())
+    })?;
+    time("bf16: attention", 4.0 * (n * n) as f64 * DIM as f64, &|| {
+        ck!(cuda::ig_attention_dit(big.ptr, att.ptr, ni, HEADS as i32, s));
+        Ok(())
+    })?;
 
     // Weight streaming: one FP8 layer (255 MB) from pinned memory.
     let layer = 3 * DIM * DIM + DIM * DIM + 2 * FF * DIM + DIM * FF;

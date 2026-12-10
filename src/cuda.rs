@@ -57,6 +57,9 @@ unsafe extern "C" {
     pub fn ig_quant_weight(rows: i32, k: i32, w: P, q: M, scales: *mut f32, s: Stream) -> i32;
     pub fn ig_dequant_weight(rows: i32, k: i32, q: P, scales: *const f32, w: M, s: Stream) -> i32;
     pub fn ig_attention_dit(qkv: P, out: M, n: i32, heads: i32, s: Stream) -> i32;
+    pub fn ig_attention8_bytes(n: i32, heads: i32, qk_bytes: *mut usize, v_bytes: *mut usize);
+    pub fn ig_attention8(qkv: P, out: M, n: i32, heads: i32, gq: P, gk: P, cs: *const f32, eps: f32, qk: M, qk_bytes: usize,
+                         v: M, v_bytes: usize, s: Stream) -> i32;
     pub fn ig_attention_text(qkv: P, out: M, n: i32, q_heads: i32, kv_heads: i32, s: Stream) -> i32;
     pub fn ig_conv2d(n: i32, h: i32, w: i32, c: i32, k: i32, r: i32, pad: i32, stride: i32, x: P, wt: P, cptr: P,
                      c_is_bias: i32, y: M, work: M, bytes: usize, s: Stream) -> i32;

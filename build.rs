@@ -11,14 +11,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=IG_ARCH");
     println!("cargo:rerun-if-env-changed=IG_PTXAS_VERBOSE");
     println!("cargo:rerun-if-changed=cuda/common.cuh");
-    const SOURCES: [&str; 4] = ["ops.cu", "attention.cu", "gemm.cu", "vae.cu"];
+    const SOURCES: [&str; 5] = ["ops.cu", "attention.cu", "attention8.cu", "gemm.cu", "vae.cu"];
     let jobs: Vec<_> = SOURCES
         .iter()
         .map(|source| {
             println!("cargo:rerun-if-changed=cuda/{source}");
             let obj = out.join(format!("{source}.o"));
             let cutlass = cutlass.clone();
-            let gencode: Vec<String> = if *source == "gemm.cu" {
+            let gencode: Vec<String> = if *source == "gemm.cu" || *source == "attention8.cu" {
                 vec!["-gencode=arch=compute_120a,code=sm_120a".into()]
             } else {
                 archs.split(',').map(|a| format!("-gencode=arch=compute_{a},code=sm_{a}", a = a.trim())).collect()

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **2× faster on RTX 50 and RTX PRO Blackwell.** The FP8 GEMMs run on the block-scaled MXFP8 instruction, which
+  GeForce Blackwell executes at twice the rate of plain FP8 (178–181 TFLOPS instead of 97–103 on an RTX 5060 Ti, same
+  results bit for bit). The transformer's attention runs on 8-bit tensor cores, INT8 QK^T and FP8 P·V with the QK norm
+  and RoPE fused in: 140 TFLOPS instead of 44, without extra memory. 1024×1024 takes 9.0 s instead of 14.3 s,
+  2048×2048 44.0 s instead of 88.4 s, an edit 12.0 s instead of 18.6 s. `selftest` checks the 8-bit attention
+  against the BF16 one; `kbench` times it.
 - **Ideogram's API map for 4.6.** `POST /v2/image/generate/ideogram-4-6` and `POST /v2/image/precise-edit/ideogram-4-6`
   take the hosted API's fields, defaults and limits and answer in its format, errors included. `async` requests poll
   `GET /v2/generations/{id}`; image URLs live at `/api/images/ephemeral/{id}.png`; `?dry_run=true` returns a price

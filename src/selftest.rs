@@ -46,6 +46,18 @@ impl T {
         println!("{} {name}: max err {:.3e} (relative {:.2e}, tolerance {tol:.0e}){}", if ok { "ok  " } else { "FAIL" },
                  err, err / peak, if bad { " NON-FINITE" } else { "" });
     }
+    /// Relative L2 error, for 8-bit paths whose worst element says little.
+    fn check_l2(&mut self, name: &str, got: &[f32], want: &[f32], tol: f64) {
+        assert_eq!(got.len(), want.len());
+        let num: f64 = got.iter().zip(want).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let den: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum::<f64>().max(1e-30);
+        let rel = (num / den).sqrt();
+        let ok = rel.is_finite() && rel <= tol;
+        if !ok {
+            self.failed += 1;
+        }
+        println!("{} {name}: relative L2 err {rel:.2e} (tolerance {tol:.0e})", if ok { "ok  " } else { "FAIL" });
+    }
 }
 
 fn f(v: &[u16]) -> Vec<f32> {
@@ -61,6 +73,9 @@ pub fn run(device: i32) -> Result<()> {
     gemms(&mut t)?;
     attention(&mut t, false)?;
     attention(&mut t, true)?;
+    if t.fp8 {
+        attention8(&mut t)?;
+    }
     norms(&mut t)?;
     conv(&mut t)?;
     println!("{}", if t.failed == 0 { "all checks passed".to_string() } else { format!("{} checks FAILED", t.failed) });
@@ -216,6 +231,36 @@ fn attention(t: &mut T, text: bool) -> Result<()> {
         }
     }
     t.check(if text { "attention text causal GQA d128" } else { "attention dit d256" }, &got, &want, 2e-2);
+    Ok(())
+}
+
+/// The FP8 transformer's 8-bit attention (QK norm + RoPE fused) against the BF16 path on the same input.
+fn attention8(t: &mut T) -> Result<()> {
+    let s = t.ctx.s;
+    let (n, heads, d) = (200usize, 2usize, 256usize);
+    let stride = 3 * heads * d;
+    let qkv = t.bf16(n * stride, 1.0);
+    let (gq, gk) = (t.bf16(d, 2.0), t.bf16(d, 2.0));
+    let ang: Vec<f32> = t.rng.normals(n * d / 2).iter().map(|a| a * 3.0).collect();
+    let mut cs = vec![0f32; n * d];
+    for p in 0..n {
+        for j in 0..d / 2 {
+            cs[p * d + j] = rb(ang[p * d / 2 + j].cos());
+            cs[p * d + d / 2 + j] = rb(ang[p * d / 2 + j].sin());
+        }
+    }
+    let (dqkv, dgq, dgk, dcs) = (t.up16(&qkv)?, t.up16(&gq)?, t.up16(&gk)?, stack::dev_f32(&cs, s)?);
+    let (mut qk8, mut v8) = (0usize, 0usize);
+    unsafe { cuda::ig_attention8_bytes(n as i32, heads as i32, &mut qk8, &mut v8) };
+    let (qkb, vb, out, want) = (Dev::new(qk8)?, Dev::new(v8)?, Dev::new(n * heads * d * 2)?, Dev::new(n * heads * d * 2)?);
+    ck!(cuda::ig_attention8(dqkv.ptr, out.ptr, n as i32, heads as i32, dgq.ptr, dgk.ptr, dcs.f32(), 1e-5, qkb.ptr, qk8,
+                            vb.ptr, v8, s));
+    let got = t.down16(&out, n * heads * d)?;
+    ck!(cuda::ig_qk_norm_rope(n as i32, dqkv.ptr, stride as i32, heads as i32, heads as i32, d as i32, dgq.ptr, dgk.ptr,
+                              dcs.f32(), 1e-5, s));
+    ck!(cuda::ig_attention_dit(dqkv.ptr, want.ptr, n as i32, heads as i32, s));
+    let want = t.down16(&want, n * heads * d)?;
+    t.check_l2("attention dit 8-bit (int8 qk, e4m3 pv) vs bf16", &got, &want, 1e-1);
     Ok(())
 }
 

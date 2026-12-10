@@ -1,11 +1,11 @@
-![ideogram-serve-fast · Rust + CUDA · 1024² in 14 seconds · In 1.7 GiB of VRAM](docs/banner.png)
+![ideogram-serve-fast · Rust + CUDA · 1024² in 9 seconds · In 1.7 GiB of VRAM](docs/banner.png)
 
 A fast Rust and CUDA inference server for [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev)
 on NVIDIA GPUs from Ampere to Blackwell.
 
 Text to image and image editing. One Docker image. No Python or PyTorch required.
 
-**1024×1024 in 14.3 s on a 16 GB card and in 3.1 s on an RTX 5090. [Up to 31× less VRAM.](#gpu-memory)**
+**1024×1024 in 9.0 s on a 16 GB card and in 3.1 s on an RTX 5090. [Up to 31× less VRAM.](#gpu-memory)**
 
 ![Four 1024×1024 images from ideogram-serve-fast: a travel poster, a chalkboard menu, a watercolor fox and a product shot](docs/samples.jpg)
 
@@ -15,12 +15,13 @@ On an RTX 5060 Ti 16 GB with 12 steps, per image, in each [memory mode](#memory-
 
 | Mode | 512×512 | 1024×1024 | 2048×2048 |
 | --- | :---: | :---: | :---: |
-| `fast` (`auto` on 16 GB) | **4.1 s** | **14.3 s** | **88.4 s** |
-| `balanced` | 5.3 s | 14.3 s | 88.5 s |
-| `minimal` | 9.4 s | 14.4 s | 88.6 s |
+| `fast` (`auto` on 16 GB) | **3.0 s** | **9.0 s** | **44.0 s** |
+| `balanced` | 5.3 s | 9.0 s | 44.1 s |
+| `minimal` | 9.3 s | 9.6 s | 44.1 s |
 
-From 1024×1024 up, streaming the transformer costs nothing: each 254 MB layer crosses PCIe in 20 ms while the
-previous one computes for 31 ms. One step takes 1.07 s at 1024×1024. An edit of a 1024×1024 image takes 18.6 s.
+Each 254 MB transformer layer crosses PCIe in 20 ms while the previous one computes: for 100 ms at 2048×2048, where
+streaming costs nothing, and for 18 ms at 1024×1024, where `minimal` waits a little. One step takes 0.63 s at
+1024×1024. An edit of a 1024×1024 image takes 12.0 s.
 
 ## GPU memory
 
@@ -28,13 +29,13 @@ Whole-process VRAM as `nvidia-smi` reports it:
 
 | Mode | 512×512 | 1024×1024 | 2048×2048 |
 | --- | :---: | :---: | :---: |
-| `fast` (`auto` on 16 GB) | 9,352 MiB | 9,994 MiB | 13,788 MiB |
-| `balanced` | 5,204 MiB | 5,846 MiB | 9,640 MiB |
-| `minimal` | **1,056 MiB** | **1,698 MiB** | **5,492 MiB** |
+| `fast` (`auto` on 16 GB) | 9,356 MiB | 9,998 MiB | 13,792 MiB |
+| `balanced` | 5,208 MiB | 5,850 MiB | 9,644 MiB |
+| `minimal` | **1,060 MiB** | **1,702 MiB** | **5,496 MiB** |
 
 Ideogram's reference pipeline moves all 33,397 MiB of its BF16 weights to the GPU before it starts, and its FP8 and
 NF4 versions are sized for a 24 GB card. ideogram-serve-fast needs **31× less VRAM** than those weights alone at
-512×512 and **19.7× less** at 1024×1024.
+512×512 and **19.6× less** at 1024×1024.
 
 The weights wait in pinned RAM instead: 13.9 GB for the text encoder and 9.2 GB for the FP8 transformer. Pass
 `IDEOGRAM_TEXT_PRECISION=fp8` to halve the text encoder to 7 GB.
@@ -64,13 +65,17 @@ does not fit the RTX 5090 or 4090, so they run the Diffusers pipeline with `enab
 On the RTX 5090 that is 15× faster at 1024×1024 in about the same memory, or 11× faster in 14× less. On the H100,
 `minimal` needs 2 GB where the official pipeline needs 39 GB, and at 2048×2048 it is also faster. The RTX 5090 runs
 the FP8 transformer and the other three BF16; every card drew the same image in `auto` and `minimal`. Measured on
-RunPod on 2026-12-10 with driver 595.112, torch 2.14.1+cu130, diffusers from main and transformers 5.27.0.
+RunPod on 2026-12-10 with driver 595.112, torch 2.14.1+cu130, diffusers from main and transformers 5.27.0. The
+RTX 5090 rows predate the MXFP8 GEMMs and 8-bit attention, which made the RTX 5060 Ti 1.6× faster at 1024×1024 and
+2× at 2048×2048; the other three cards do not use them.
 
 ## Quality
 
-The FP8 transformer keeps a scale for every weight row and for every token. With the same seed it draws the same
-picture and the same lettering as BF16; small details move the way they do between neighboring seeds. Pass
-`IDEOGRAM_PRECISION=bf16` for the full-precision transformer, at 1.81 s a step instead of 1.07 s.
+The FP8 transformer keeps a scale for every weight row and for every token, and runs attention in 8 bits: INT8 with a
+scale per token for QK^T, FP8 with a scale per 32 keys for P·V. With the same seed it draws the same picture and the
+same lettering as BF16; small details move the way they do between neighboring seeds. The 8-bit attention changes
+the transformer's output about as much as reordering the BF16 attention's sums does, and less than the FP8 weights.
+Pass `IDEOGRAM_PRECISION=bf16` for the full-precision transformer, at 1.81 s a step instead of 0.63 s.
 
 ![The same prompt and seed with the FP8 transformer (left) and BF16 (right)](docs/fp8-vs-bf16.jpg)
 
@@ -87,7 +92,7 @@ work best.
 
 | NVIDIA GPUs | Transformer | Tested on |
 | --- | --- | --- |
-| GeForce RTX 50 series, RTX PRO Blackwell (sm_120) | FP8 | RTX 5060 Ti 16 GB, RTX 5090 |
+| GeForce RTX 50 series, RTX PRO Blackwell (sm_120) | FP8, 8-bit attention | RTX 5060 Ti 16 GB, RTX 5090 |
 | Data center Blackwell (sm_100) | BF16 | not yet |
 | Hopper (sm_90) | BF16 | H100 SXM |
 | Ada (sm_89) | BF16 | RTX 4090 |
@@ -212,7 +217,10 @@ Other commands: `generate`, `bench` (timings and memory as JSON lines), `selftes
 
 - **Rust + CUDA.** Reads the published safetensors and `tokenizer.json` directly. No Python, no PyTorch.
 - **FP8 transformer.** Weights and activations in FP8 with a scale for every row and token, on CUTLASS Blackwell
-  kernels at about 100 TFLOPS on the RTX 5060 Ti. Other GPUs run the transformer in BF16 through cuBLASLt.
+  kernels that use the block-scaled MXFP8 instruction at twice the plain FP8 rate: about 180 TFLOPS on the RTX 5060
+  Ti. Other GPUs run the transformer in BF16 through cuBLASLt.
+- **8-bit attention.** With the FP8 transformer, QK^T runs in INT8 and P·V in FP8 on the same 4× faster tensor cores
+  (140 TFLOPS against 44 for BF16), with the QK norm and RoPE fused into the quantization.
 - **Weight streaming.** The text encoder and transformer layers stay in pinned RAM and stream into two GPU slots
   while the previous layer computes.
 - **Precomputed conditioning.** The timestep embeddings and all 408 AdaLN modulations are computed once per size on

@@ -220,8 +220,13 @@ impl Dit {
         let h = Dev::temp(n * DIM * 2, s)?;
         let big = Dev::temp((n * 3 * DIM).max(chunk * 2 * FF) * 2, s)?;
         let att = Dev::temp(n * DIM * 2, s)?;
-        let y = Dev::temp(n * DIM * 2, s)?;
-        let xa = Dev::temp((n * DIM).max(chunk * FF) * ab, s)?;
+        // With the FP8 transformer the 8-bit attention keeps its INT8 Q/K in y and its E4M3 V in xa, idle while it runs.
+        let (mut qk8, mut v8) = (0usize, 0usize);
+        if self.fmt == Format::Fp8 {
+            unsafe { cuda::ig_attention8_bytes(n as i32, HEADS as i32, &mut qk8, &mut v8) };
+        }
+        let y = Dev::temp((n * DIM * 2).max(qk8), s)?;
+        let xa = Dev::temp(((n * DIM).max(chunk * FF) * ab).max(v8), s)?;
         let xs = Dev::temp(n * 4, s)?;
         let v = Dev::temp(n_img * LATENT * 2, s)?;
         let h_img = h.at(n_cond * DIM * 2);
@@ -273,13 +278,16 @@ impl Dit {
 
         ck!(cuda::ig_rms_mod(ni, d, h.ptr, p(at.an1), scale_msa, EPS, ob, oq, os, s));
         self.mm(ctx, n, xa.ptr, xs.f32(), base, at.qkv, big.ptr, 3 * DIM)?;
-        ck!(cuda::ig_qk_norm_rope(ni, big.ptr, (3 * DIM) as i32, HEADS as i32, HEADS as i32, HEAD as i32, p(at.nq),
-                                  p(at.nk), run.cs.f32(), EPS, s));
-        ck!(cuda::ig_attention_dit(big.ptr, att.ptr, ni, HEADS as i32, s));
         if fp8 {
+            // QK norm, RoPE and attention on 8-bit tensor cores (INT8 QK^T, E4M3 P.V); scratch in y and xa.
+            ck!(cuda::ig_attention8(big.ptr, att.ptr, ni, HEADS as i32, p(at.nq), p(at.nk), run.cs.f32(), EPS, y.ptr,
+                                    y.bytes, xa.ptr, xa.bytes, s));
             ck!(cuda::ig_quant_rows(ni, d, att.ptr, xa.ptr, xs.f32(), s));
             self.mm(ctx, n, xa.ptr, xs.f32(), base, at.o, y.ptr, DIM)?;
         } else {
+            ck!(cuda::ig_qk_norm_rope(ni, big.ptr, (3 * DIM) as i32, HEADS as i32, HEADS as i32, HEAD as i32, p(at.nq),
+                                      p(at.nk), run.cs.f32(), EPS, s));
+            ck!(cuda::ig_attention_dit(big.ptr, att.ptr, ni, HEADS as i32, s));
             self.mm(ctx, n, att.ptr, null(), base, at.o, y.ptr, DIM)?;
         }
         ck!(cuda::ig_residual(ni, d, h.ptr, y.ptr, p(at.an2), gate_msa, EPS, s));
