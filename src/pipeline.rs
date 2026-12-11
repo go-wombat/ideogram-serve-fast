@@ -166,6 +166,8 @@ pub struct Timings {
     pub peak_vae: usize,
     /// Device memory in use when the request started, as cudaMemGetInfo reports it (bytes).
     pub used_before: usize,
+    /// Text encoder layers that were cached in spare VRAM when the prompt was encoded (bytes).
+    pub text_cached: usize,
 }
 
 pub struct Image {
@@ -184,8 +186,16 @@ pub struct Engine {
     dit: Dit,
     vae: Vae,
     mods: HashMap<(usize, usize, usize), Arc<Mods>>,
+    /// `auto` with the transformer on the GPU: text encoder layers stay in spare VRAM between requests.
+    text_cache: bool,
+    /// Device bytes each request shape needed beyond the weights at its peak (width, height, reference tokens,
+    /// prompt tokens / 64), measured.
+    need: HashMap<(usize, usize, usize, usize), usize>,
     pub load_ms: f64,
 }
+
+/// Free device memory the text encoder cache leaves untouched.
+const CACHE_MARGIN: usize = 768 << 20;
 
 pub const MU: f64 = 1.25;
 pub const STD: f64 = 2.25;
@@ -219,7 +229,56 @@ impl Engine {
             (te.device_bytes() + dit.device_bytes()) as f64 / 1e9,
             vae.weight_bytes() as f64 / 1e6
         );
-        Ok(Engine { opts, placement, ctx, te, dit, vae, mods: HashMap::new(), load_ms })
+        // In `auto` with the whole transformer on the GPU, PCIe idles while it denoises: text encoder layers are
+        // uploaded into spare VRAM then, so the next prompt copies fewer. Planned for a 1024 x 1024 request first.
+        let text_cache = p.memory == Memory::Auto && p.dit_ram_layers == 0 && p.text_ram_layers > 0;
+        let mut engine = Engine { opts, placement, ctx, te, dit, vae, mods: HashMap::new(), text_cache, need: HashMap::new(),
+                                  load_ms };
+        if text_cache {
+            let need = engine.need_estimate(1024, 1024, 0, 64);
+            let budget = engine.cache_budget(cuda::mem_info().0.saturating_sub(need), need);
+            let added = engine.te.cache_fill(budget)?;
+            engine.te.cache_wait()?;
+            eprintln!("auto: {} MiB of text encoder layers cached in spare VRAM", added >> 20);
+        }
+        engine.load_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(engine)
+    }
+
+    /// Bytes beyond the weights a request is expected to need at its peak, before one of its shape has run:
+    /// the text encoder's two layer slots and activations for the longest prompt, or the VAE (about 1.1 GiB per
+    /// megapixel) and the transformer's buffers.
+    fn need_estimate(&self, width: usize, height: usize, ref_tokens: usize, tokens: usize) -> usize {
+        let text = 2 * self.te.layer_bytes() + (640 << 20);
+        let mp = (width * height + ref_tokens * 32 * 32) as f64 / (1 << 20) as f64;
+        let image = (mp * 1.25 * (1u64 << 30) as f64) as usize + (256 << 20) + (tokens + ref_tokens) * (96 << 10);
+        text.max(image)
+    }
+
+    /// Cache bytes that fit in `room` (free device memory beyond what the request still needs), less the margin
+    /// and within --vram-mib, `need` being the request's peak beyond the weights.
+    fn cache_budget(&self, room: usize, need: usize) -> usize {
+        let mut budget = room.saturating_sub(CACHE_MARGIN);
+        if self.opts.vram_mib > 0 {
+            let held = cuda::live_bytes() + need;
+            budget = budget.min((self.opts.vram_mib << 20).saturating_sub(held + CACHE_MARGIN));
+        }
+        budget
+    }
+
+    /// Generates `req.num_images` images (seeds `seed`, `seed + 1`, ...). The prompt and the reference
+    /// images are encoded once for all of them. If the GPU runs out of memory with text encoder layers cached,
+    /// they are dropped and the request runs again.
+    pub fn generate(&mut self, req: &Request, mut on_step: impl FnMut(usize, usize)) -> Result<Vec<Image>> {
+        match self.generate_once(req, &mut on_step, true) {
+            Err(e) if e.contains("CUDA error 2 (") && self.te.cached_bytes() > 0 => {
+                cuda::clear_error();
+                let freed = self.te.cache_drop(usize::MAX)?;
+                eprintln!("{e}: dropped {} MiB of cached text encoder layers, running the request again", freed >> 20);
+                self.generate_once(req, &mut on_step, false)
+            }
+            r => r,
+        }
     }
 
     pub fn check_size(width: usize, height: usize) -> Result<()> {
@@ -235,9 +294,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Generates `req.num_images` images (seeds `seed`, `seed + 1`, ...). The prompt and the reference
-    /// images are encoded once for all of them.
-    pub fn generate(&mut self, req: &Request, mut on_step: impl FnMut(usize, usize)) -> Result<Vec<Image>> {
+    /// One attempt at `generate`; `fill`: top up the text encoder cache while the transformer runs.
+    fn generate_once(&mut self, req: &Request, on_step: &mut impl FnMut(usize, usize), fill: bool)
+                     -> Result<Vec<Image>> {
         if req.steps == 0 || req.steps > 100 {
             return Err("steps must be 1..100".into());
         }
@@ -269,12 +328,27 @@ impl Engine {
         }
         let t0 = Instant::now();
         let s = self.ctx.s;
+        let ids = self.te.tokenize(&req.prompt, req.refs.is_empty())?;
+        // Room for this request's peak: cached text encoder layers give way to it.
+        let shape = (width, height, n_ref, ids.len().div_ceil(64));
+        let need = match self.need.get(&shape) {
+            Some(&b) => b,
+            None => self.need_estimate(width, height, n_ref, ids.len()),
+        };
+        if self.te.cached_bytes() > 0 {
+            let free = cuda::mem_info().0;
+            if free < need + CACHE_MARGIN {
+                self.te.cache_drop(need + CACHE_MARGIN - free)?;
+            }
+        }
+        let cached_text = self.te.cached_bytes();
+        let base = cuda::live_bytes() - cached_text;
         let (free, total) = cuda::mem_info();
         cuda::reset_peak();
-        let ids = self.te.tokenize(&req.prompt, req.refs.is_empty())?;
         let feats = self.te.encode(&self.ctx, &ids)?;
         cuda::sync(s)?;
         let peak_text = cuda::peak_bytes();
+        let mut used = peak_text - base - cached_text;
         cuda::reset_peak();
         let t_text = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -314,9 +388,31 @@ impl Engine {
             let t_prep = t_start.elapsed().as_secs_f64() * 1e3;
 
             let steps = req.steps;
-            self.dit.sample(&self.ctx, &run, |j| on_step(j, steps))?;
+            let top_up = fill && self.text_cache && i == 0;
+            let (vram, c_before) = (self.opts.vram_mib, self.te.cached_bytes());
+            let te = &mut self.te;
+            let (mut pre_peak, mut filled) = (0, Ok(0));
+            self.dit.sample(&self.ctx, &run, |j| {
+                if j == 0 && top_up {
+                    // The transformer's buffers are all allocated now; the VAE and the next prompt need the rest
+                    // of `need`. Text encoder layers fill what is left, uploaded while the transformer computes.
+                    pre_peak = cuda::peak_bytes();
+                    let rest = need.saturating_sub(cuda::live_bytes().saturating_sub(base + c_before));
+                    let mut budget = cuda::mem_info().0.saturating_sub(rest + CACHE_MARGIN);
+                    if vram > 0 {
+                        budget = budget.min((vram << 20).saturating_sub(cuda::live_bytes() + rest + CACHE_MARGIN));
+                    }
+                    filled = te.cache_fill(budget);
+                    cuda::reset_peak();
+                }
+                on_step(j, steps)
+            })?;
+            filled?;
             cuda::sync(s)?;
-            let peak_dit = cuda::peak_bytes();
+            let c_after = self.te.cached_bytes();
+            let post_peak = cuda::peak_bytes();
+            let peak_dit = pre_peak.max(post_peak);
+            used = used.max(pre_peak.saturating_sub(base + c_before)).max(post_peak.saturating_sub(base + c_after));
             cuda::reset_peak();
             let t_steps = t_start.elapsed().as_secs_f64() * 1e3;
 
@@ -324,6 +420,7 @@ impl Engine {
             drop(run);
             cuda::sync(s)?;
             let peak_vae = cuda::peak_bytes();
+            used = used.max(peak_vae.saturating_sub(base + c_after));
             cuda::reset_peak();
             let (mut ow, mut oh) = (width, height);
             if let Some((rw, rh)) = restore {
@@ -362,9 +459,13 @@ impl Engine {
                     peak_dit,
                     peak_vae,
                     used_before: total - free,
+                    text_cached: cached_text,
                 },
             });
             t_start = Instant::now();
+        }
+        if self.text_cache {
+            self.need.insert(shape, used);
         }
         Ok(images)
     }

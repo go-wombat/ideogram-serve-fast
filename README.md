@@ -5,7 +5,7 @@ on NVIDIA GPUs from Ampere to Blackwell.
 
 Text to image and image editing. One Docker image. No Python or PyTorch required.
 
-**1024×1024 in 9.0 s on a 16 GB card and in 3.1 s on an RTX 5090. [Up to 31× less VRAM.](#gpu-memory)**
+**1024×1024 in 8.5 s on a 16 GB card and in 3.1 s on an RTX 5090. [Up to 31× less VRAM.](#gpu-memory)**
 
 ![Four 1024×1024 images from ideogram-serve-fast: a travel poster, a chalkboard menu, a watercolor fox and a product shot](docs/samples.jpg)
 
@@ -15,7 +15,8 @@ On an RTX 5060 Ti 16 GB with 12 steps, per image, in each [memory mode](#memory-
 
 | Mode | 512×512 | 1024×1024 | 2048×2048 |
 | --- | :---: | :---: | :---: |
-| `fast` (`auto` on 16 GB) | **3.0 s** | **9.0 s** | **44.0 s** |
+| `auto` (the default) | **2.6 s** | **8.5 s** | **44.1 s** |
+| `fast` | 3.0 s | 9.0 s | 44.0 s |
 | `balanced` | 5.3 s | 9.0 s | 44.1 s |
 | `minimal` | 9.3 s | 9.6 s | 44.1 s |
 
@@ -23,13 +24,18 @@ Each 254 MB transformer layer crosses PCIe in 20 ms while the previous one compu
 streaming costs nothing, and for 18 ms at 1024×1024, where `minimal` waits a little. One step takes 0.63 s at
 1024×1024. An edit of a 1024×1024 image takes 12.0 s.
 
+On a 16 GB card `auto` keeps the transformer on the GPU, like `fast`, and fills the spare VRAM with 13 of the text
+encoder's 36 layers, uploaded while the transformer computes. The prompt then takes 0.69 s instead of 1.08 s; a
+larger request takes that memory back first.
+
 ## GPU memory
 
-Whole-process VRAM as `nvidia-smi` reports it:
+Whole-process VRAM as `nvidia-smi` reports it: `auto` lends the spare memory to the text encoder, so it fills the card.
 
 | Mode | 512×512 | 1024×1024 | 2048×2048 |
 | --- | :---: | :---: | :---: |
-| `fast` (`auto` on 16 GB) | 9,356 MiB | 9,998 MiB | 13,792 MiB |
+| `auto` (the default) | 14,582 MiB | 15,178 MiB | 14,902 MiB |
+| `fast` | 9,356 MiB | 9,998 MiB | 13,792 MiB |
 | `balanced` | 5,208 MiB | 5,850 MiB | 9,644 MiB |
 | `minimal` | **1,060 MiB** | **1,702 MiB** | **5,496 MiB** |
 
@@ -206,7 +212,7 @@ the command. `GET /health` shows the active ones.
 | `fast` | RAM | GPU |
 | `balanced` | RAM | half the layers in RAM |
 | `minimal` | RAM | RAM |
-| `auto` | the fastest mode that fits, with room for a 2048×2048 request | |
+| `auto` | the fastest mode that fits, with room for a 2048×2048 request; spare VRAM keeps text encoder layers between requests | |
 
 Weights in RAM are pinned and stream to the GPU while the previous layer computes. Every mode draws the same image.
 
@@ -222,7 +228,8 @@ Other commands: `generate`, `bench` (timings and memory as JSON lines), `selftes
 - **8-bit attention.** With the FP8 transformer, QK^T runs in INT8 and P·V in FP8 on the same 4× faster tensor cores
   (140 TFLOPS against 44 for BF16), with the QK norm and RoPE fused into the quantization.
 - **Weight streaming.** The text encoder and transformer layers stay in pinned RAM and stream into two GPU slots
-  while the previous layer computes.
+  while the previous layer computes. In `auto`, text encoder layers also wait in spare VRAM between requests,
+  uploaded while the transformer computes.
 - **Precomputed conditioning.** The timestep embeddings and all 408 AdaLN modulations are computed once per size on
   the CPU, so 727 MB of weights never reach the GPU.
 - **One phase at a time.** The text encoder, the transformer and the VAE each free their memory before the next

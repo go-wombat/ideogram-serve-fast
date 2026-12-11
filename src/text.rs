@@ -177,6 +177,31 @@ impl TextEncoder {
     pub fn device_bytes(&self) -> usize {
         self.stack.device_bytes()
     }
+
+    /// Spare-VRAM cache of streamed layers (see Stack::cache_fill).
+    pub fn cache_fill(&mut self, budget: usize) -> Result<usize> {
+        self.stack.cache_fill(budget)
+    }
+
+    pub fn cache_drop(&mut self, bytes: usize) -> Result<usize> {
+        self.stack.cache_drop(bytes)
+    }
+
+    pub fn cache_wait(&self) -> Result<()> {
+        self.stack.cache_wait()
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.stack.cached_bytes()
+    }
+
+    pub fn uncached_bytes(&self) -> usize {
+        self.stack.uncached_bytes()
+    }
+
+    pub fn layer_bytes(&self) -> usize {
+        self.stack.layer_bytes
+    }
 }
 
 /// cos and sin (64 each, BF16-rounded) per position for the 1-D rotary embedding the text model

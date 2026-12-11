@@ -8,6 +8,11 @@
   and RoPE fused in: 140 TFLOPS instead of 44, without extra memory. 1024×1024 takes 9.0 s instead of 14.3 s,
   2048×2048 44.0 s instead of 88.4 s, an edit 12.0 s instead of 18.6 s. `selftest` checks the 8-bit attention
   against the BF16 one; `kbench` times it.
+- **Spare VRAM for the text encoder in `auto`.** With the transformer on the GPU, `auto` uploads text encoder layers
+  into spare VRAM while the transformer computes and keeps them between requests: on a 16 GB card 13 of the 36
+  layers, so the prompt takes 0.69 s instead of 1.08 s and 1024×1024 8.5 s instead of 9.0 s. A larger request takes
+  the memory back first, and running out of memory with layers cached drops them and runs the request again.
+  `--vram-mib` caps it; `fast`, `balanced` and `minimal` keep their footprints. Images are unchanged.
 - **Ideogram's API map for 4.6.** `POST /v2/image/generate/ideogram-4-6` and `POST /v2/image/precise-edit/ideogram-4-6`
   take the hosted API's fields, defaults and limits and answer in its format, errors included. `async` requests poll
   `GET /v2/generations/{id}`; image URLs live at `/api/images/ephemeral/{id}.png`; `?dry_run=true` returns a price

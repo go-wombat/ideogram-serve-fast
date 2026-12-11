@@ -214,6 +214,7 @@ fn bench(o: &HashMap<String, String>) -> Result<(), String> {
                 "peak_text_mib": t.peak_text as f64 / 1048576.0, "peak_dit_mib": t.peak_dit as f64 / 1048576.0,
                 "peak_vae_mib": t.peak_vae as f64 / 1048576.0,
                 "used_before_mib": t.used_before as f64 / 1048576.0, "device_total_mib": total as f64 / 1048576.0,
+                "text_cached_mib": t.text_cached as f64 / 1048576.0,
                 "load_ms": engine.load_ms, "prompt": prompt,
             });
             println!("{line}");

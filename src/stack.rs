@@ -190,20 +190,26 @@ pub fn ptr(base: *const u8, off: usize) -> *const c_void {
 }
 
 /// Per-layer blobs: some resident on the GPU, the rest kept in pinned host memory and streamed through two
-/// device slots while the previous layer computes.
+/// device slots while the previous layer computes. Streamed layers can also be cached in spare VRAM between
+/// passes, which their copies then skip.
 pub struct Stack {
     /// Resident layers' device copies (None for streamed layers).
     dev: Vec<Option<Dev>>,
     /// Streamed layers' pinned copies (None for resident layers).
     host: Vec<Option<Pinned>>,
-    /// Streamed layers in order, and each layer's index in that list.
+    /// Layers kept in host memory, spread over the stack.
     streamed: Vec<usize>,
+    /// Cached copies of streamed layers, and the events that mark their uploads.
+    cache: Vec<Option<Dev>>,
+    cache_ev: Vec<Event>,
+    /// The streamed layers the current pass copies (the uncached ones) in order, and each layer's index there.
+    active: Vec<usize>,
     pos: Vec<Option<usize>>,
     slots: Vec<Dev>,
     copy: Stream,
     ready: [Event; 2],
     free: [Event; 2],
-    /// Streamed uses in the current pass, and how many copies have been issued.
+    /// Copied uses in the current pass, and how many copies have been issued.
     total: usize,
     issued: usize,
     pub layer_bytes: usize,
@@ -223,15 +229,11 @@ impl Stack {
         let layers = host.len();
         let layer_bytes = host[0].bytes;
         let streamed = streamed_layers(layers, ram);
-        let mut pos = vec![None; layers];
-        for (i, &l) in streamed.iter().enumerate() {
-            pos[l] = Some(i);
-        }
         let copy = cuda::stream()?;
         let mut dev = Vec::with_capacity(layers);
         let mut kept = Vec::with_capacity(layers);
         for (l, h) in host.into_iter().enumerate() {
-            if pos[l].is_some() {
+            if streamed.contains(&l) {
                 dev.push(None);
                 kept.push(Some(h));
             } else {
@@ -246,7 +248,10 @@ impl Stack {
             dev,
             host: kept,
             streamed,
-            pos,
+            cache: (0..layers).map(|_| None).collect(),
+            cache_ev: vec![std::ptr::null_mut(); layers],
+            active: Vec::new(),
+            pos: vec![None; layers],
             slots: Vec::new(),
             copy,
             ready: [cuda::event(false)?, cuda::event(false)?],
@@ -270,9 +275,69 @@ impl Stack {
         (self.layers() - self.streamed.len()) * self.layer_bytes
     }
 
-    /// Allocate the two streaming slots (no-op when every layer is resident).
+    /// Device bytes of the cached streamed layers.
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.iter().filter(|c| c.is_some()).count() * self.layer_bytes
+    }
+
+    /// Bytes of streamed layers not cached yet.
+    pub fn uncached_bytes(&self) -> usize {
+        self.host_bytes() - self.cached_bytes()
+    }
+
+    /// Cache streamed layers on the GPU, up to `budget` bytes, uploading them on the copy stream behind any
+    /// copy already queued. Stops at the first allocation that fails. Returns the bytes added.
+    pub fn cache_fill(&mut self, mut budget: usize) -> Result<usize> {
+        let mut added = 0;
+        for i in 0..self.streamed.len() {
+            let l = self.streamed[i];
+            if self.cache[l].is_some() {
+                continue;
+            }
+            if budget < self.layer_bytes {
+                break;
+            }
+            let Ok(d) = Dev::new(self.layer_bytes) else {
+                cuda::clear_error();
+                break;
+            };
+            let h = self.host[l].as_ref().unwrap();
+            cuda::copy(d.ptr, h.ptr as *const c_void, h.bytes, self.copy)?;
+            if self.cache_ev[l].is_null() {
+                self.cache_ev[l] = cuda::event(false)?;
+            }
+            cuda::record(self.cache_ev[l], self.copy)?;
+            self.cache[l] = Some(d);
+            budget -= self.layer_bytes;
+            added += self.layer_bytes;
+        }
+        Ok(added)
+    }
+
+    /// Wait for the cache uploads (and any copy) queued so far.
+    pub fn cache_wait(&self) -> Result<()> {
+        cuda::sync(self.copy)
+    }
+
+    /// Free cached layers, the last ones first, until at least `bytes` are freed (usize::MAX: all). Only between
+    /// passes. Returns the bytes freed.
+    pub fn cache_drop(&mut self, bytes: usize) -> Result<usize> {
+        cuda::sync(self.copy)?;
+        let mut freed = 0;
+        for i in (0..self.streamed.len()).rev() {
+            if freed >= bytes {
+                break;
+            }
+            if self.cache[self.streamed[i]].take().is_some() {
+                freed += self.layer_bytes;
+            }
+        }
+        Ok(freed)
+    }
+
+    /// Allocate the two streaming slots (no-op when the pass copies no layer).
     pub fn open(&mut self) -> Result<()> {
-        if !self.streamed.is_empty() && self.slots.is_empty() {
+        if !self.active.is_empty() && self.slots.is_empty() {
             self.slots = vec![Dev::new(self.layer_bytes)?, Dev::new(self.layer_bytes)?];
         }
         Ok(())
@@ -287,12 +352,17 @@ impl Stack {
         Ok(())
     }
 
-    /// Begin `uses` layer uses in order (layer = use % layers), prefetching the first two streamed ones.
+    /// Begin `uses` layer uses in order (layer = use % layers), prefetching the first two copied ones.
     pub fn start(&mut self, uses: usize) -> Result<()> {
+        self.active = self.streamed.iter().copied().filter(|&l| self.cache[l].is_none()).collect();
+        self.pos = vec![None; self.layers()];
+        for (i, &l) in self.active.iter().enumerate() {
+            self.pos[l] = Some(i);
+        }
         self.open()?;
-        let (layers, ram) = (self.layers(), self.streamed.len());
-        // Streamed uses among the first `uses`: whole passes plus the streamed layers of the last partial one.
-        self.total = uses / layers * ram + self.streamed.iter().filter(|&&l| l < uses % layers).count();
+        let (layers, ram) = (self.layers(), self.active.len());
+        // Copied uses among the first `uses`: whole passes plus the copied layers of the last partial one.
+        self.total = uses / layers * ram + self.active.iter().filter(|&&l| l < uses % layers).count();
         self.issued = 0;
         for _ in 0..2.min(self.total) {
             self.prefetch()?;
@@ -306,23 +376,28 @@ impl Stack {
         if j >= 2 {
             cuda::wait(self.copy, self.free[slot])?;
         }
-        let h = self.host[self.streamed[j % self.streamed.len()]].as_ref().unwrap();
+        let h = self.host[self.active[j % self.active.len()]].as_ref().unwrap();
         cuda::copy(self.slots[slot].ptr, h.ptr as *const c_void, h.bytes, self.copy)?;
         cuda::record(self.ready[slot], self.copy)?;
         self.issued += 1;
         Ok(())
     }
 
-    /// Index of use g among the streamed uses, if its layer is streamed.
+    /// Index of use g among the copied uses, if its layer is copied.
     fn streamed_use(&self, g: usize) -> Option<usize> {
         let layers = self.layers();
-        self.pos[g % layers].map(|p| g / layers * self.streamed.len() + p)
+        self.pos[g % layers].map(|p| g / layers * self.active.len() + p)
     }
 
     /// Device address of use g's layer, once its copy has landed (ordered on stream s).
     pub fn get(&mut self, g: usize, s: Stream) -> Result<*const u8> {
+        let l = g % self.layers();
+        if let Some(d) = &self.cache[l] {
+            cuda::wait(s, self.cache_ev[l])?;
+            return Ok(d.ptr as *const u8);
+        }
         match self.streamed_use(g) {
-            None => Ok(self.dev[g % self.layers()].as_ref().unwrap().ptr as *const u8),
+            None => Ok(self.dev[l].as_ref().unwrap().ptr as *const u8),
             Some(j) => {
                 cuda::wait(s, self.ready[j % 2])?;
                 Ok(self.slots[j % 2].ptr as *const u8)

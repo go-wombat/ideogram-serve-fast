@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn cudaEventSynchronize(event: Event) -> i32;
     fn cudaEventElapsedTime(ms: *mut f32, start: Event, end: Event) -> i32;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+    fn cudaGetLastError() -> i32;
     fn cudaDeviceGetAttribute(value: *mut i32, attr: i32, device: i32) -> i32;
     fn cudaGetErrorString(code: i32) -> *const std::ffi::c_char;
     fn cudaDeviceSynchronize() -> i32;
@@ -119,6 +120,11 @@ pub fn mem_info() -> (usize, usize) {
     let (mut free, mut total) = (0, 0);
     unsafe { cudaMemGetInfo(&mut free, &mut total) };
     (free, total)
+}
+
+/// Reset the last-error state after an allocation that was allowed to fail.
+pub fn clear_error() {
+    unsafe { cudaGetLastError() };
 }
 
 pub fn sync_device() -> Result<()> {
