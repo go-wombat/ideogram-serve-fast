@@ -1,4 +1,4 @@
-![ideogram-serve-fast · Rust + CUDA · 1024² in 9 seconds · In 1.7 GiB of VRAM](docs/banner.png)
+![ideogram-serve-fast · Rust + CUDA · 1024² in 8.5 seconds · In 1.7 GiB of VRAM](docs/banner.png)
 
 A fast Rust and CUDA inference server for [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev)
 on NVIDIA GPUs from Ampere to Blackwell.

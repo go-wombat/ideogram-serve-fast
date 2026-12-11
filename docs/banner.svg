@@ -21,7 +21,7 @@
   </g>
   <path d="M1398 233 H1556 V181 L1628 253 L1556 325 V273 H1398 Z" fill="#ff4a0f"/>
   <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-weight="700" letter-spacing="-3">
-    <text x="50" y="575" font-size="150" fill="#111">1024² in 9 seconds.</text>
+    <text x="50" y="575" font-size="150" fill="#111">1024² in 8.5 seconds.</text>
     <text x="50" y="740" font-size="150" fill="#ff4a0f">In 1.7 GiB of VRAM.</text>
   </g>
 </svg>
