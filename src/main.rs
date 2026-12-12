@@ -8,6 +8,7 @@ mod latent_norm;
 mod pipeline;
 mod schedule;
 mod snapback;
+mod split;
 mod selftest;
 mod stack;
 mod text;
@@ -43,6 +44,8 @@ options:
   --precision auto|fp8|bf16  transformer (default auto: FP8 on SM120, BF16 elsewhere)
   --text-precision bf16|fp8  text encoder weights (default bf16)
   --device N         CUDA device (default 0)
+  --text-device N    run the text encoder, whole, on this GPU
+  --split-device N   split the transformer's rows with this GPU
 
 Every option can also be set as IDEOGRAM_<NAME>, e.g. IDEOGRAM_MEMORY=minimal or IDEOGRAM_API_KEY.";
 
@@ -75,6 +78,12 @@ fn setting<T: std::str::FromStr>(o: &HashMap<String, String>, key: &str, default
     }
 }
 
+/// A GPU number, or none when the option is absent or empty.
+fn device_opt(o: &HashMap<String, String>, key: &str) -> Result<Option<i32>, String> {
+    let v: String = setting(o, key, String::new())?;
+    if v.is_empty() { Ok(None) } else { v.parse().map(Some).map_err(|_| format!("bad value for --{key}: {v}")) }
+}
+
 fn options(o: &HashMap<String, String>) -> Result<Options, String> {
     let precision: String = setting(o, "precision", "auto".to_string())?;
     let ram_layers: String = setting(o, "ram-layers", String::new())?;
@@ -90,6 +99,8 @@ fn options(o: &HashMap<String, String>) -> Result<Options, String> {
         },
         vram_mib: setting(o, "vram-mib", 0)?,
         device: setting(o, "device", 0)?,
+        text_device: device_opt(o, "text-device")?,
+        split_device: device_opt(o, "split-device")?,
     })
 }
 

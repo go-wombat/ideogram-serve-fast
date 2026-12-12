@@ -13,6 +13,16 @@
   layers, so the prompt takes 0.69 s instead of 1.08 s and 1024×1024 8.5 s instead of 9.0 s. A larger request takes
   the memory back first, and running out of memory with layers cached drops them and runs the request again.
   `--vram-mib` caps it; `fast`, `balanced` and `minimal` keep their footprints. Images are unchanged.
+- **Two GPUs.** `IDEOGRAM_SPLIT_DEVICE` (`--split-device`) puts the FP8 transformer on a second GPU too and has each
+  compute half of every image: every block works row by row except attention, so each runs its half of the rows and
+  sends the other its quantized keys and values at every layer, packed and through pinned RAM (GeForce cards have no
+  peer access). The image is the same as on one GPU, byte for byte; `selftest` checks the split attention. On two RTX
+  5060 Ti, the second in a PCIe 4.0 x4 slot: 1024×1024 6.9 s instead of 8.5 s, 2048×2048 31.0 s instead of 43.4 s.
+  `IDEOGRAM_TEXT_DEVICE` (`--text-device`) puts the whole text encoder on the second GPU instead: the prompt takes
+  0.04 s, 512×512 2.0 s instead of 2.6 s. With `IDEOGRAM_GPU=0,1` compose gives the container both GPUs.
+- **Fix: `auto` running out of memory at 2048×2048** after smaller requests in the same process (the request then ran
+  again, twice as long). The text encoder cache counted the engine's live buffers but not the blocks the stream-ordered
+  allocator keeps until the next synchronization; it now counts those too and the pool is trimmed between requests.
 - **Ideogram's API map for 4.6.** `POST /v2/image/generate/ideogram-4-6` and `POST /v2/image/precise-edit/ideogram-4-6`
   take the hosted API's fields, defaults and limits and answer in its format, errors included. `async` requests poll
   `GET /v2/generations/{id}`; image URLs live at `/api/images/ephemeral/{id}.png`; `?dry_run=true` returns a price

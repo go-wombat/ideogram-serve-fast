@@ -97,6 +97,7 @@ pub fn serve(mut engine: Engine, cfg: Config) -> Result<(), String> {
         "status": "ok", "model": "Ideogram 4.6 dev", "memory": p.memory.name(),
         "precision": format!("{:?}", p.dit).to_lowercase(), "text_precision": format!("{:?}", engine.opts.text).to_lowercase(),
         "ram_layers": p.dit_ram_layers, "text_ram_layers": p.text_ram_layers, "device": engine.opts.device,
+        "split_device": engine.opts.split_device, "text_device": engine.opts.text_device,
         "max_queue": cfg.max_queue, "api_key_required": cfg.api_key.is_some(),
     })
     .to_string();

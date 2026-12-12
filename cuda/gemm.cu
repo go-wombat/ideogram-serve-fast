@@ -137,9 +137,11 @@ struct Layouts {
 
 extern "C" int ig_lt_create(cublasLtHandle_t *handle) { return int(cublasLtCreate(handle)); }
 
-extern "C" int ig_gemm_bf16(cublasLtHandle_t handle, int m, int n, int k, const void *x, int ldx, const void *w,
-                            int ldw, int w_kn, const void *bias, void *y, int ldy, int out_f32, float alpha, float beta,
-                            void *work, size_t bytes, cudaStream_t stream) {
+// m_algo: the M to choose the algorithm for (0: m), so that rows computed in parts (a split across GPUs) round as
+// they would all together.
+extern "C" int ig_gemm_bf16_as(cublasLtHandle_t handle, int m, int m_algo, int n, int k, const void *x, int ldx,
+                               const void *w, int ldw, int w_kn, const void *bias, void *y, int ldy, int out_f32,
+                               float alpha, float beta, void *work, size_t bytes, cudaStream_t stream) {
     Layouts l;
     IG_TRY(cublasLtMatmulDescCreate(&l.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     cublasOperation_t ta = w_kn ? CUBLAS_OP_N : CUBLAS_OP_T, tb = CUBLAS_OP_N;
@@ -155,17 +157,36 @@ extern "C" int ig_gemm_bf16(cublasLtHandle_t handle, int m, int n, int k, const 
     // Column-major: C (n x m) = op(A) (n x k) * B (k x m), A = W, B = X.
     if (w_kn) IG_TRY(cublasLtMatrixLayoutCreate(&l.a, CUDA_R_16BF, n, k, ldw));
     else IG_TRY(cublasLtMatrixLayoutCreate(&l.a, CUDA_R_16BF, k, n, ldw));
-    IG_TRY(cublasLtMatrixLayoutCreate(&l.b, CUDA_R_16BF, k, m, ldx));
-    IG_TRY(cublasLtMatrixLayoutCreate(&l.c, out_f32 ? CUDA_R_32F : CUDA_R_16BF, n, m, ldy));
+    int mh = m_algo > 0 ? m_algo : m;
+    IG_TRY(cublasLtMatrixLayoutCreate(&l.b, CUDA_R_16BF, k, mh, ldx));
+    IG_TRY(cublasLtMatrixLayoutCreate(&l.c, out_f32 ? CUDA_R_32F : CUDA_R_16BF, n, mh, ldy));
     cublasLtMatmulPreference_t pref;
     IG_TRY(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &bytes, sizeof(bytes));
     cublasLtMatmulHeuristicResult_t result;
     int found = 0;
     int status = cublasLtMatmulAlgoGetHeuristic(handle, l.op, l.a, l.b, l.c, l.c, pref, 1, &result, &found);
+    if (!status && found && mh != m) {
+        // The same algorithm on the real M, if it runs there; otherwise the one chosen for it.
+        cublasLtMatrixLayoutDestroy(l.b);
+        cublasLtMatrixLayoutDestroy(l.c);
+        l.b = l.c = nullptr;
+        IG_TRY(cublasLtMatrixLayoutCreate(&l.b, CUDA_R_16BF, k, m, ldx));
+        IG_TRY(cublasLtMatrixLayoutCreate(&l.c, out_f32 ? CUDA_R_32F : CUDA_R_16BF, n, m, ldy));
+        cublasLtMatmulHeuristicResult_t check;
+        if (cublasLtMatmulAlgoCheck(handle, l.op, l.a, l.b, l.c, l.c, &result.algo, &check) || check.workspaceSize > bytes)
+            status = cublasLtMatmulAlgoGetHeuristic(handle, l.op, l.a, l.b, l.c, l.c, pref, 1, &result, &found);
+    }
     cublasLtMatmulPreferenceDestroy(pref);
     if (status) return status;
     if (!found) return -3;
     return int(cublasLtMatmul(handle, l.op, &alpha, w, l.a, x, l.b, &beta, y, l.c, y, l.c, &result.algo, work, bytes,
                               stream));
+}
+
+extern "C" int ig_gemm_bf16(cublasLtHandle_t handle, int m, int n, int k, const void *x, int ldx, const void *w,
+                            int ldw, int w_kn, const void *bias, void *y, int ldy, int out_f32, float alpha, float beta,
+                            void *work, size_t bytes, cudaStream_t stream) {
+    return ig_gemm_bf16_as(handle, m, 0, n, k, x, ldx, w, ldw, w_kn, bias, y, ldy, out_f32, alpha, beta, work, bytes,
+                           stream);
 }

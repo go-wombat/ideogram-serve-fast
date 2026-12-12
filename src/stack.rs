@@ -163,6 +163,14 @@ impl Ctx {
         Ok(())
     }
 
+    /// gemm with the algorithm cuBLASLt picks for m_algo rows, so a share of the rows rounds as all of them would.
+    pub fn gemm_as(&self, m: usize, m_algo: usize, x: *const c_void, ldx: usize, w: *const c_void, n: usize, k: usize,
+                   bias: *const c_void, y: *mut c_void, ldy: usize) -> Result<()> {
+        ck!(cuda::ig_gemm_bf16_as(self.lt, m as i32, m_algo as i32, n as i32, k as i32, x, ldx as i32, w, k as i32, 0, bias,
+                                  y, ldy as i32, 0, 1.0, 0.0, self.work.ptr, self.work.bytes, self.s));
+        Ok(())
+    }
+
     /// y = x * W^T with E4M3 rows x (scales xs) and E4M3 weights (scales ws).
     pub fn gemm_fp8(&self, m: usize, xq: *const c_void, xs: *const f32, w: *const c_void, ws: *const f32, n: usize,
                     k: usize, y: *mut c_void, ldy: usize) -> Result<()> {

@@ -14,13 +14,19 @@ type M = *mut c_void;
 
 unsafe extern "C" {
     fn cudaSetDevice(device: i32) -> i32;
+    fn cudaGetDevice(device: *mut i32) -> i32;
     fn cudaMalloc(p: *mut M, bytes: usize) -> i32;
     fn cudaFree(p: M) -> i32;
     fn cudaMallocAsync(p: *mut M, bytes: usize, stream: Stream) -> i32;
+    fn cudaDeviceGetDefaultMemPool(pool: *mut M, device: i32) -> i32;
+    fn cudaMemPoolGetAttribute(pool: M, attr: i32, value: *mut c_void) -> i32;
+    fn cudaMemPoolSetAttribute(pool: M, attr: i32, value: *mut c_void) -> i32;
+    fn cudaMemPoolTrimTo(pool: M, keep: usize) -> i32;
     fn cudaFreeAsync(p: M, stream: Stream) -> i32;
     fn cudaHostAlloc(p: *mut M, bytes: usize, flags: u32) -> i32;
     fn cudaFreeHost(p: M) -> i32;
     fn cudaMemcpyAsync(dst: M, src: P, bytes: usize, kind: i32, stream: Stream) -> i32;
+    fn cudaMemcpyPeerAsync(dst: M, dst_device: i32, src: P, src_device: i32, bytes: usize, stream: Stream) -> i32;
     fn cudaMemcpy2DAsync(dst: M, dpitch: usize, src: P, spitch: usize, width: usize, height: usize, kind: i32,
                          stream: Stream) -> i32;
     fn cudaMemsetAsync(dst: M, value: i32, bytes: usize, stream: Stream) -> i32;
@@ -40,6 +46,8 @@ unsafe extern "C" {
     pub fn ig_lt_create(handle: *mut Lt) -> i32;
     pub fn ig_gemm_bf16(lt: Lt, m: i32, n: i32, k: i32, x: P, ldx: i32, w: P, ldw: i32, w_kn: i32, bias: P, y: M,
                         ldy: i32, out_f32: i32, alpha: f32, beta: f32, work: M, bytes: usize, s: Stream) -> i32;
+    pub fn ig_gemm_bf16_as(lt: Lt, m: i32, m_algo: i32, n: i32, k: i32, x: P, ldx: i32, w: P, ldw: i32, w_kn: i32, bias: P,
+                           y: M, ldy: i32, out_f32: i32, alpha: f32, beta: f32, work: M, bytes: usize, s: Stream) -> i32;
     pub fn ig_gemm_fp8(m: i32, n: i32, k: i32, x: P, w: P, xs: *const f32, ws: *const f32, y: M, ldy: i32, sf: P,
                        sf_bytes: usize, scratch: M, bytes: usize, s: Stream) -> i32;
     pub fn ig_rms_mod(rows: i32, width: i32, x: P, gain: P, modv: *const f32, eps: f32, out_b: M, out_q: M,
@@ -61,6 +69,10 @@ unsafe extern "C" {
     pub fn ig_attention8_bytes(n: i32, heads: i32, qk_bytes: *mut usize, v_bytes: *mut usize);
     pub fn ig_attention8(qkv: P, out: M, n: i32, heads: i32, gq: P, gk: P, cs: *const f32, eps: f32, qk: M, qk_bytes: usize,
                          v: M, v_bytes: usize, s: Stream) -> i32;
+    pub fn ig_attention8_prep(qkv: P, r0: i32, r1: i32, n: i32, heads: i32, gq: P, gk: P, cs: *const f32, eps: f32, qk: M,
+                              qk_bytes: usize, v: M, v_bytes: usize, s: Stream) -> i32;
+    pub fn ig_attention8_rows(r0: i32, r1: i32, n: i32, heads: i32, qk: M, v: M, out: M, s: Stream) -> i32;
+    pub fn ig_attention8_layout(n: i32, heads: i32, k: *mut usize, sk: *mut usize, vt: *mut usize, sf: *mut usize);
     pub fn ig_attention_text(qkv: P, out: M, n: i32, q_heads: i32, kv_heads: i32, s: Stream) -> i32;
     pub fn ig_conv2d(n: i32, h: i32, w: i32, c: i32, k: i32, r: i32, pad: i32, stride: i32, x: P, wt: P, cptr: P,
                      c_is_bias: i32, y: M, work: M, bytes: usize, s: Stream) -> i32;
@@ -108,6 +120,13 @@ pub fn set_device(device: i32) -> Result<()> {
     Ok(())
 }
 
+/// The calling thread's current device.
+pub fn device() -> usize {
+    let mut d = 0;
+    unsafe { cudaGetDevice(&mut d) };
+    d as usize
+}
+
 /// The device's compute capability, e.g. (12, 0) for RTX 50 and RTX PRO Blackwell.
 pub fn compute_capability(device: i32) -> Result<(i32, i32)> {
     let (mut major, mut minor) = (0, 0);
@@ -132,18 +151,45 @@ pub fn sync_device() -> Result<()> {
     Ok(())
 }
 
-// Bytes of device memory held by engine buffers, and the most ever held.
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+// Bytes of device memory the engine holds, and the most it has held, per device (the current one's are read): its
+// cudaMalloc buffers counted here, plus what the stream-ordered pool has reserved for its temporary buffers. The pool
+// keeps freed blocks until the stream synchronizes, so it can hold more than the live temporaries add up to.
+const DEVICES: usize = 16;
+static LIVE: [AtomicUsize; DEVICES] = [const { AtomicUsize::new(0) }; DEVICES];
+static PEAK: [AtomicUsize; DEVICES] = [const { AtomicUsize::new(0) }; DEVICES];
 
+fn held(d: usize, bytes: usize) {
+    let live = LIVE[d].fetch_add(bytes, Relaxed) + bytes;
+    PEAK[d].fetch_max(live, Relaxed);
+}
+fn pool() -> M {
+    let mut p = ptr::null_mut();
+    unsafe { cudaDeviceGetDefaultMemPool(&mut p, device() as i32) };
+    p
+}
+// cudaMemPoolAttrReservedMemCurrent, cudaMemPoolAttrReservedMemHigh.
+const RESERVED: i32 = 5;
+const RESERVED_HIGH: i32 = 6;
+fn pool_attr(attr: i32) -> usize {
+    let mut v = 0u64;
+    unsafe { cudaMemPoolGetAttribute(pool(), attr, &mut v as *mut u64 as M) };
+    v as usize
+}
 pub fn live_bytes() -> usize {
-    LIVE.load(Relaxed)
+    LIVE[device().min(DEVICES - 1)].load(Relaxed) + pool_attr(RESERVED)
 }
 pub fn peak_bytes() -> usize {
-    PEAK.load(Relaxed)
+    PEAK[device().min(DEVICES - 1)].load(Relaxed) + pool_attr(RESERVED_HIGH)
 }
 pub fn reset_peak() {
-    PEAK.store(LIVE.load(Relaxed), Relaxed);
+    let d = device().min(DEVICES - 1);
+    PEAK[d].store(LIVE[d].load(Relaxed), Relaxed);
+    let mut zero = 0u64;
+    unsafe { cudaMemPoolSetAttribute(pool(), RESERVED_HIGH, &mut zero as *mut u64 as M) };
+}
+/// Returns the pool's free blocks to the device (after the streams that freed them have synchronized).
+pub fn trim() {
+    unsafe { cudaMemPoolTrimTo(pool(), 0) };
 }
 
 /// Owned device memory.
@@ -151,6 +197,7 @@ pub struct Dev {
     pub ptr: M,
     pub bytes: usize,
     stream: Option<Stream>,
+    dev: usize,
 }
 unsafe impl Send for Dev {}
 unsafe impl Sync for Dev {}
@@ -163,9 +210,9 @@ impl Dev {
         if code != 0 {
             return Err(format!("{} (allocating {} MiB)", err(code, "cudaMalloc"), bytes >> 20));
         }
-        let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
-        PEAK.fetch_max(live, Relaxed);
-        Ok(Dev { ptr: p, bytes, stream: None })
+        let dev = device().min(DEVICES - 1);
+        held(dev, bytes);
+        Ok(Dev { ptr: p, bytes, stream: None, dev })
     }
     /// Stream-ordered allocation, freed in stream order when dropped (no device synchronization).
     pub fn temp(bytes: usize, s: Stream) -> Result<Dev> {
@@ -175,9 +222,7 @@ impl Dev {
         if code != 0 {
             return Err(format!("{} (allocating {} MiB)", err(code, "cudaMallocAsync"), bytes >> 20));
         }
-        let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
-        PEAK.fetch_max(live, Relaxed);
-        Ok(Dev { ptr: p, bytes, stream: Some(s) })
+        Ok(Dev { ptr: p, bytes, stream: Some(s), dev: device().min(DEVICES - 1) })
     }
     pub fn from_host(data: &[u8], s: Stream) -> Result<Dev> {
         let d = Dev::new(data.len())?;
@@ -219,15 +264,24 @@ impl Drop for Dev {
     fn drop(&mut self) {
         match self.stream {
             Some(s) => unsafe { cudaFreeAsync(self.ptr, s) },
-            None => unsafe { cudaFree(self.ptr) },
+            None => {
+                unsafe { cudaFree(self.ptr) };
+                LIVE[self.dev].fetch_sub(self.bytes, Relaxed);
+                0
+            }
         };
-        LIVE.fetch_sub(self.bytes, Relaxed);
     }
 }
 
 /// Device-to-device or host<->device copy of `bytes` on a stream.
 pub fn copy(dst: M, src: P, bytes: usize, s: Stream) -> Result<()> {
     ck!(cudaMemcpyAsync(dst, src, bytes, 4, s)); // cudaMemcpyDefault: unified addressing decides
+    Ok(())
+}
+
+/// Copy between two GPUs' memory (through the host when they have no peer access).
+pub fn copy_peer(dst: M, dst_device: i32, src: P, src_device: i32, bytes: usize, s: Stream) -> Result<()> {
+    ck!(cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, s));
     Ok(())
 }
 
@@ -248,6 +302,15 @@ impl Pinned {
     pub fn new(bytes: usize) -> Result<Pinned> {
         let mut p = ptr::null_mut();
         let code = unsafe { cudaHostAlloc(&mut p, bytes.max(64), 0) };
+        if code != 0 {
+            return Err(format!("{} (pinning {} MiB)", err(code, "cudaHostAlloc"), bytes >> 20));
+        }
+        Ok(Pinned { ptr: p as *mut u8, bytes })
+    }
+    /// Pinned for every GPU, not only the current one (staging between two GPUs).
+    pub fn portable(bytes: usize) -> Result<Pinned> {
+        let mut p = ptr::null_mut();
+        let code = unsafe { cudaHostAlloc(&mut p, bytes.max(64), 1) }; // cudaHostAllocPortable
         if code != 0 {
             return Err(format!("{} (pinning {} MiB)", err(code, "cudaHostAlloc"), bytes >> 20));
         }

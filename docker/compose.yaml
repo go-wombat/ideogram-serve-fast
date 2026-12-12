@@ -18,6 +18,11 @@ services:
       IDEOGRAM_PUBLIC_URL: "${IDEOGRAM_PUBLIC_URL:-}"
       IDEOGRAM_MAX_QUEUE: "${IDEOGRAM_MAX_QUEUE:-16}"
       IDEOGRAM_KEEP_IMAGES_MIB: "${IDEOGRAM_KEEP_IMAGES_MIB:-512}"
+      # With IDEOGRAM_GPU=0,1: a second GPU for half of every image, or for the text encoder (see README, Two GPUs).
+      IDEOGRAM_SPLIT_DEVICE: "${IDEOGRAM_SPLIT_DEVICE:-}"
+      IDEOGRAM_TEXT_DEVICE: "${IDEOGRAM_TEXT_DEVICE:-}"
+      # GPU numbers in PCI order, as nvidia-smi shows them.
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
     volumes:
       - ../models/${IDEOGRAM_MODEL:-ideogram-4.6-dev}:/models/ideogram-4.6-dev:ro
     deploy:

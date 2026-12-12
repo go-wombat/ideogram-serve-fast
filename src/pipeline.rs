@@ -2,6 +2,7 @@
 use crate::{
     cuda::{self, Dev, Result},
     dit::{self, Dit},
+    split::Split,
     snapback,
     vae::REF_DIM,
     schedule::{self, Mods, Rng},
@@ -66,6 +67,10 @@ pub struct Options {
     /// GPU memory `auto` may plan for, in MiB; 0 means what is free at startup.
     pub vram_mib: usize,
     pub device: i32,
+    /// Run the text encoder on this GPU, whole, instead of the main one.
+    pub text_device: Option<i32>,
+    /// Split the transformer's rows with this GPU (FP8, whole on both).
+    pub split_device: Option<i32>,
 }
 
 /// What `Engine::load` chose from the options.
@@ -183,7 +188,10 @@ pub struct Engine {
     pub placement: Placement,
     ctx: Ctx,
     te: TextEncoder,
+    /// The text encoder's GPU and context, when it is not the main one.
+    tdev: Option<(i32, Ctx)>,
     dit: Dit,
+    split: Option<Split>,
     vae: Vae,
     mods: HashMap<(usize, usize, usize), Arc<Mods>>,
     /// `auto` with the transformer on the GPU: text encoder layers stay in spare VRAM between requests.
@@ -207,7 +215,10 @@ impl Engine {
         cuda::set_device(opts.device)?;
         let ctx = Ctx::new()?;
         let (major, minor) = cuda::compute_capability(opts.device)?;
-        let placement = place(&opts, major == 12, cuda::mem_info().0)?;
+        let mut placement = place(&opts, major == 12, cuda::mem_info().0)?;
+        if opts.text_device.is_some() {
+            placement.text_ram_layers = 0; // whole on its own GPU
+        }
         let p = &placement;
         eprintln!(
             "sm_{major}{minor}, memory {}: text encoder {:?} with {}/{} layers in RAM, transformer {:?} with {}/{} \
@@ -215,8 +226,27 @@ impl Engine {
             p.memory.name(), opts.text, p.text_ram_layers, crate::text::LAYERS, p.dit, p.dit_ram_layers,
             schedule::LAYERS
         );
-        let te = TextEncoder::load(&opts.model, opts.text, p.text_ram_layers)?;
+        let (te, tdev) = match opts.text_device {
+            Some(td) => {
+                cuda::set_device(td)?;
+                let tctx = Ctx::new()?;
+                let te = TextEncoder::load(&opts.model, opts.text, 0)?;
+                cuda::set_device(opts.device)?;
+                eprintln!("text encoder on GPU {td}");
+                (te, Some((td, tctx)))
+            }
+            None => (TextEncoder::load(&opts.model, opts.text, p.text_ram_layers)?, None),
+        };
         let dit = Dit::load(&opts.model, p.dit, p.dit_ram_layers, &ctx)?;
+        let split = match opts.split_device {
+            Some(sd) if p.dit == Format::Fp8 && p.dit_ram_layers == 0 => {
+                let sp = Split::load(&opts.model, p.dit, opts.device, sd)?;
+                eprintln!("transformer rows split with GPU {sd}");
+                Some(sp)
+            }
+            Some(_) => return Err("a split needs the FP8 transformer whole on the GPU".into()),
+            None => None,
+        };
         let vae = Vae::load(&opts.model)?;
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
@@ -231,8 +261,8 @@ impl Engine {
         );
         // In `auto` with the whole transformer on the GPU, PCIe idles while it denoises: text encoder layers are
         // uploaded into spare VRAM then, so the next prompt copies fewer. Planned for a 1024 x 1024 request first.
-        let text_cache = p.memory == Memory::Auto && p.dit_ram_layers == 0 && p.text_ram_layers > 0;
-        let mut engine = Engine { opts, placement, ctx, te, dit, vae, mods: HashMap::new(), text_cache, need: HashMap::new(),
+        let text_cache = p.memory == Memory::Auto && p.dit_ram_layers == 0 && p.text_ram_layers > 0 && tdev.is_none();
+        let mut engine = Engine { opts, placement, ctx, te, tdev, dit, split, vae, mods: HashMap::new(), text_cache, need: HashMap::new(),
                                   load_ms };
         if text_cache {
             let need = engine.need_estimate(1024, 1024, 0, 64);
@@ -328,6 +358,9 @@ impl Engine {
         }
         let t0 = Instant::now();
         let s = self.ctx.s;
+        // Start from what the weights and the cache hold: the pool gives back what earlier requests freed.
+        cuda::sync(s)?;
+        cuda::trim();
         let ids = self.te.tokenize(&req.prompt, req.refs.is_empty())?;
         // Room for this request's peak: cached text encoder layers give way to it.
         let shape = (width, height, n_ref, ids.len().div_ceil(64));
@@ -345,7 +378,23 @@ impl Engine {
         let base = cuda::live_bytes() - cached_text;
         let (free, total) = cuda::mem_info();
         cuda::reset_peak();
-        let feats = self.te.encode(&self.ctx, &ids)?;
+        let feats = match &self.tdev {
+            Some((td, tctx)) => {
+                cuda::set_device(*td)?;
+                let f = self.te.encode(tctx, &ids)?;
+                cuda::sync(tctx.s)?;
+                cuda::set_device(self.opts.device)?;
+                let out = Dev::temp(f.bytes, s)?;
+                cuda::copy_peer(out.ptr, self.opts.device, f.ptr, *td, f.bytes, s)?;
+                cuda::sync(s)?;
+                cuda::set_device(*td)?;
+                drop(f);
+                cuda::sync(tctx.s)?;
+                cuda::set_device(self.opts.device)?;
+                out
+            }
+            None => self.te.encode(&self.ctx, &ids)?,
+        };
         cuda::sync(s)?;
         let peak_text = cuda::peak_bytes();
         let mut used = peak_text - base - cached_text;
@@ -392,7 +441,7 @@ impl Engine {
             let (vram, c_before) = (self.opts.vram_mib, self.te.cached_bytes());
             let te = &mut self.te;
             let (mut pre_peak, mut filled) = (0, Ok(0));
-            self.dit.sample(&self.ctx, &run, |j| {
+            let mut step = |j: usize| {
                 if j == 0 && top_up {
                     // The transformer's buffers are all allocated now; the VAE and the next prompt need the rest
                     // of `need`. Text encoder layers fill what is left, uploaded while the transformer computes.
@@ -406,7 +455,13 @@ impl Engine {
                     cuda::reset_peak();
                 }
                 on_step(j, steps)
-            })?;
+            };
+            match &mut self.split {
+                Some(sp) if Split::boundary(run.n_cond, run.n_img()).is_some() => {
+                    sp.sample(&mut self.dit, &self.ctx, &run, &mut step)?
+                }
+                _ => self.dit.sample(&self.ctx, &run, &mut step)?,
+            }
             filled?;
             cuda::sync(s)?;
             let c_after = self.te.cached_bytes();

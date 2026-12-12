@@ -46,6 +46,29 @@ NF4 versions are sized for a 24 GB card. ideogram-serve-fast needs **31× less V
 The weights wait in pinned RAM instead: 13.9 GB for the text encoder and 9.2 GB for the FP8 transformer. Pass
 `IDEOGRAM_TEXT_PRECISION=fp8` to halve the text encoder to 7 GB.
 
+## Two GPUs
+
+With `IDEOGRAM_GPU=0,1` the container sees both cards, numbered 0 and 1, and one of these settings puts the second
+to work:
+
+- `IDEOGRAM_SPLIT_DEVICE=1`: both GPUs hold the FP8 transformer and each computes half of every image, swapping
+  attention keys and values at every layer. The picture is the same as on one GPU, byte for byte.
+- `IDEOGRAM_TEXT_DEVICE=1`: the second GPU holds the whole text encoder (13 GB), so the prompt takes 0.04 s and the
+  first GPU needs 10 GB.
+
+Two RTX 5060 Ti, the second in a PCIe 4.0 x4 slot, `auto`, one request at a time:
+
+| | 512×512 | 1024×1024 | 2048×2048 | Edit, 1024×1024, first request |
+| --- | :---: | :---: | :---: | :---: |
+| One GPU | 2.6 s | 8.5 s | 43.4 s | 11.8 s |
+| `IDEOGRAM_SPLIT_DEVICE=1` | 2.3 s | **6.9 s** | **31.0 s** | **9.6 s** |
+| `IDEOGRAM_TEXT_DEVICE=1` | **2.0 s** | 7.9 s | 42.4 s | 10.9 s |
+
+GeForce cards have no peer access, so the keys and values travel through RAM. The x4 slot carries 4.9 GB/s each way
+when both directions are busy, which is what stops the split at 1.23× for 1024×1024 and 1.4× for 2048×2048; with both
+cards on the CPU's lanes it should do better. For many users at once, one server per GPU is the better use: two
+requests in parallel, each as fast as alone.
+
 ## Compared with the reference pipelines
 
 Ideogram 4.6 dev's own Python pipelines, installed and run as its model card shows, next to ideogram-serve-fast on
@@ -201,7 +224,9 @@ the command. `GET /health` shows the active ones.
 | `IDEOGRAM_PUBLIC_URL` | `--public-url` | the request's host | Base of the returned image URLs, for servers behind a proxy. |
 | `IDEOGRAM_MAX_QUEUE` | `--max-queue` | `16` | Requests waiting or running before 429. |
 | `IDEOGRAM_KEEP_IMAGES_MIB` | `--keep-images-mib` | `512` | Memory for the generated images behind the `url` fields. |
-| `IDEOGRAM_GPU` | `--device` | `0` | GPU to use. |
+| `IDEOGRAM_GPU` | `--device` | `0` | GPU to use; `0,1` gives the container two ([Two GPUs](#two-gpus)). |
+| `IDEOGRAM_SPLIT_DEVICE` | `--split-device` | none | A second GPU that computes half of every image. |
+| `IDEOGRAM_TEXT_DEVICE` | `--text-device` | none | A second GPU that holds the whole text encoder. |
 | `IDEOGRAM_MODEL` | `--model` | `ideogram-4.6-dev` | Checkpoint folder under `models/` (the flag takes a path). |
 
 ### Memory modes
@@ -227,6 +252,8 @@ Other commands: `generate`, `bench` (timings and memory as JSON lines), `selftes
   Ti. Other GPUs run the transformer in BF16 through cuBLASLt.
 - **8-bit attention.** With the FP8 transformer, QK^T runs in INT8 and P·V in FP8 on the same 4× faster tensor cores
   (140 TFLOPS against 44 for BF16), with the QK norm and RoPE fused into the quantization.
+- **Two GPUs.** Every block works row by row except attention, so each GPU runs half of the rows; each quantizes its
+  rows' keys and values as one GPU would, packs them and copies them to the other through pinned RAM in chunks.
 - **Weight streaming.** The text encoder and transformer layers stay in pinned RAM and stream into two GPU slots
   while the previous layer computes. In `auto`, text encoder layers also wait in spare VRAM between requests,
   uploaded while the transformer computes.

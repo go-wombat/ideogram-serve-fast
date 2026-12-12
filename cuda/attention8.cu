@@ -65,10 +65,10 @@ V v_at(void *base, size_t npad, int heads) {
 // Per-head RMSNorm and rotate-half RoPE of q and k exactly as qk_norm_rope in ops.cu (values rounded to BF16),
 // then INT8 with one scale per (token, head). One warp per (token, q|k head); rows n..npad get zeros.
 __global__ void qk_quant(const B *qkv, int heads, const B *gq, const B *gk, const float *cs, float eps, int n,
-                         int npad, QK s) {
+                         int npad, int r0, int r1, QK s) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-    int r = warp / (2 * heads), head = warp % (2 * heads);
-    if (r >= npad) return;
+    int r = r0 + warp / (2 * heads), head = warp % (2 * heads);
+    if (r >= r1) return;
     bool is_q = head < heads;
     int h = is_q ? head : head - heads;
     constexpr int half = D / 2;
@@ -80,7 +80,7 @@ __global__ void qk_quant(const B *qkv, int heads, const B *gq, const B *gk, cons
         if (!lane) *scale = 0.f;
         return;
     }
-    const B *x = qkv + size_t(r) * 3 * heads * D + head * D;
+    const B *x = qkv + size_t(r - r0) * 3 * heads * D + head * D;
     const B *g = is_q ? gq : gk;
     float a[4], b[4], ss = 0.f;
     {
@@ -118,15 +118,15 @@ __global__ void qk_quant(const B *qkv, int heads, const B *gq, const B *gk, cons
 }
 
 // V^T in E4M3 with a power-of-two scale per (channel, 32 keys). One block per (32 keys, head), a thread per channel.
-__global__ void v_quant(const B *qkv, int heads, int n, int npad, V s) {
-    int blk = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+__global__ void v_quant(const B *qkv, int heads, int n, int npad, int r0, V s) {
+    int blk = r0 / 32 + blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     size_t stride = 3 * size_t(heads) * D;
     const B *src = qkv + 2 * heads * D + h * D + d;
     float x[32], amax = 0.f;
 #pragma unroll
     for (int c = 0; c < 32; ++c) {
         int key = blk * 32 + perm32(c);
-        x[c] = key < n ? to_f(src[key * stride]) : 0.f;
+        x[c] = key < n ? to_f(src[size_t(key - r0) * stride]) : 0.f;
         amax = fmaxf(amax, fabsf(x[c]));
     }
     // The smallest e with amax / 2^e <= 448.
@@ -147,13 +147,13 @@ __global__ void v_quant(const B *qkv, int heads, int n, int npad, V s) {
 // P = 2^(score - max) <= 2^Tau is scaled by 2^(8 - Tau) into E4M3 and the A scale takes that back out.
 constexpr int Tau = 4;
 
-__global__ void __launch_bounds__(128, 2) attn8(QK qk, V v, B *out, int n, int npad, int heads) {
+__global__ void __launch_bounds__(128, 2) attn8(QK qk, V v, B *out, int n, int npad, int heads, int q0) {
     __shared__ __align__(128) uint8_t ks[T * D];  // row = key, 16-byte chunk c at c ^ (row & 7)
     __shared__ __align__(128) uint8_t vts[D * T]; // row = channel, 16-byte chunk c at c ^ ((row >> 1) & 3)
     __shared__ __align__(16) uint8_t sfs[T / 32][D];
     __shared__ __align__(16) float sks[T];
     const int h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-    const int base = blockIdx.x * 64, width = heads * D;
+    const int base = q0 + blockIdx.x * 64, width = heads * D;
     const int row[2] = {base + warp * 16 + g, base + warp * 16 + g + 8};
     const int8_t *qh = qk.q + size_t(h) * npad * D, *kh = qk.k + size_t(h) * npad * D;
     const uint8_t *vh = v.vt + size_t(h) * D * npad, *sfh = v.sf + size_t(h) * (npad / 32) * D;
@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(128, 2) attn8(QK qk, V v, B *out, int n, int n
         sum[i] += __shfl_xor_sync(0xffffffff, sum[i], 2);
         if (row[i] >= n) continue;
         float inv = sum[i] > 0.f ? 1.f / sum[i] : 0.f;
-        B *dst = out + size_t(row[i]) * width + h * D;
+        B *dst = out + size_t(row[i] - q0) * width + h * D;
 #pragma unroll
         for (int d = 0; d < D / 8; ++d)
             *reinterpret_cast<B2 *>(dst + 8 * d + 2 * t) = __floats2bfloat162_rn(o[d][2 * i] * inv, o[d][2 * i + 1] * inv);
@@ -321,8 +321,45 @@ extern "C" int ig_attention8(const B *qkv, B *out, int n, int heads, const B *gq
     V v = v_at(v_buf, npad, heads);
     if (qk.bytes > qk_bytes || v.bytes > v_bytes) return int(cudaErrorInvalidValue);
     long warps = long(npad) * 2 * heads;
-    qk_quant<<<(warps * 32 + 255) / 256, 256, 0, stream>>>(qkv, heads, gq, gk, cs, eps, n, npad, qk);
-    v_quant<<<dim3(npad / 32, heads), D, 0, stream>>>(qkv, heads, n, npad, v);
-    attn8<<<dim3(npad / 64, heads), 128, 0, stream>>>(qk, v, out, n, npad, heads);
+    qk_quant<<<(warps * 32 + 255) / 256, 256, 0, stream>>>(qkv, heads, gq, gk, cs, eps, n, npad, 0, npad, qk);
+    v_quant<<<dim3(npad / 32, heads), D, 0, stream>>>(qkv, heads, n, npad, 0, v);
+    attn8<<<dim3(npad / 64, heads), 128, 0, stream>>>(qk, v, out, n, npad, heads, 0);
     return int(cudaGetLastError());
+}
+
+// Split across GPUs: each one owns the rows [r0, r1) of the sequence (multiples of 64, r1 = npad for the last). prep
+// quantizes their Q, K and V (qkv holds only those rows) into the full-sequence buffers; once the other rows' K and V
+// have been copied in, rows computes attention for queries [r0, r1) over all n keys into out (r1 - r0 rows).
+extern "C" int ig_attention8_prep(const B *qkv, int r0, int r1, int n, int heads, const B *gq, const B *gk,
+                                  const float *cs, float eps, void *qk_buf, size_t qk_bytes, void *v_buf, size_t v_bytes,
+                                  cudaStream_t stream) {
+    int npad = (n + 63) / 64 * 64;
+    QK qk = qk_at(qk_buf, npad, heads);
+    V v = v_at(v_buf, npad, heads);
+    if (qk.bytes > qk_bytes || v.bytes > v_bytes || r0 % 64 || r1 % 64 || r1 > npad || r0 >= r1) return int(cudaErrorInvalidValue);
+    long warps = long(r1 - r0) * 2 * heads;
+    qk_quant<<<(warps * 32 + 255) / 256, 256, 0, stream>>>(qkv, heads, gq, gk, cs, eps, n, npad, r0, r1, qk);
+    v_quant<<<dim3((r1 - r0) / 32, heads), D, 0, stream>>>(qkv, heads, n, npad, r0, v);
+    return int(cudaGetLastError());
+}
+
+extern "C" int ig_attention8_rows(int r0, int r1, int n, int heads, void *qk_buf, void *v_buf, B *out, cudaStream_t stream) {
+    int npad = (n + 63) / 64 * 64;
+    if (r0 % 64 || r1 % 64 || r1 > npad || r0 >= r1) return int(cudaErrorInvalidValue);
+    attn8<<<dim3((r1 - r0) / 64, heads), 128, 0, stream>>>(qk_at(qk_buf, npad, heads), v_at(v_buf, npad, heads), out, n,
+                                                         npad, heads, r0);
+    return int(cudaGetLastError());
+}
+
+// Where the parts sit, in bytes from the buffer starts: K (int8 [head][npad][256]) and its scales (f32 [head][npad])
+// in the Q/K buffer; V^T (E4M3 [head][256][npad]) and its scales ([head][npad / 32][256]) in the V buffer.
+extern "C" void ig_attention8_layout(int n, int heads, size_t *k, size_t *sk, size_t *vt, size_t *sf) {
+    size_t npad = (n + 63) / 64 * 64;
+    char *z = nullptr;
+    QK qk = qk_at(z, npad, heads);
+    V v = v_at(z, npad, heads);
+    *k = size_t(reinterpret_cast<char *>(qk.k) - z);
+    *sk = size_t(reinterpret_cast<char *>(qk.sk) - z);
+    *vt = size_t(v.vt - reinterpret_cast<uint8_t *>(z));
+    *sf = size_t(v.sf - reinterpret_cast<uint8_t *>(z));
 }

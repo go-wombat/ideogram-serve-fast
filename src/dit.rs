@@ -60,7 +60,7 @@ pub struct Dit {
     pub fmt: Format,
     pub store: Arc<Store>,
     at: At,
-    stack: Stack,
+    pub(crate) stack: Stack,
     input_w: Dev,
     input_b: Dev,
     final_w: Dev,
@@ -80,13 +80,13 @@ pub struct Run {
     pub n_cond: usize,
     pub gh: usize,
     pub gw: usize,
-    h_cond: Dev,
-    cs: Dev,
-    mods: Dev,
-    last: Dev,
-    dts: Vec<f32>,
+    pub(crate) h_cond: Dev,
+    pub(crate) cs: Dev,
+    pub(crate) mods: Dev,
+    pub(crate) last: Dev,
+    pub(crate) dts: Vec<f32>,
     pub z: Dev,
-    zb: Dev,
+    pub(crate) zb: Dev,
 }
 
 impl Run {
@@ -347,4 +347,115 @@ fn rope(positions: &[[u32; 3]]) -> Vec<f32> {
         }
     });
     cs
+}
+
+/// One GPU's share of a transformer split by rows (split.rs): its m rows of the sequence and the attention buffers
+/// for all n rows (INT8 Q/K and E4M3 V^T as ig_attention8 lays them out).
+pub struct Rows {
+    pub m: usize,
+    chunk: usize,
+    h: Dev,
+    big: Dev,
+    att: Dev,
+    y: Dev,
+    xa: Dev,
+    xs: Dev,
+    v: Dev,
+    pub qk: Dev,
+    pub vb: Dev,
+}
+
+impl Rows {
+    /// Buffers for m rows of an n-row sequence, `img` of them image rows, on the current device.
+    pub fn new(m: usize, img: usize, n: usize, s: cuda::Stream) -> Result<Rows> {
+        let chunk = host::round_up(m.div_ceil(m.div_ceil(FFN_ROWS)), 64).min(m);
+        let (mut qk8, mut v8) = (0usize, 0usize);
+        unsafe { cuda::ig_attention8_bytes(n as i32, HEADS as i32, &mut qk8, &mut v8) };
+        Ok(Rows {
+            m,
+            chunk,
+            h: Dev::temp(m * DIM * 2, s)?,
+            big: Dev::temp((m * 3 * DIM).max(chunk * 2 * FF) * 2, s)?,
+            att: Dev::temp(m * DIM * 2, s)?,
+            y: Dev::temp(m * DIM * 2, s)?,
+            xa: Dev::temp((m * DIM).max(chunk * FF), s)?,
+            xs: Dev::temp(m * 4, s)?,
+            v: Dev::temp(img * LATENT * 2, s)?,
+            qk: Dev::temp(qk8, s)?,
+            vb: Dev::temp(v8, s)?,
+        })
+    }
+}
+
+impl Dit {
+    /// Split by rows, start of a step: the first `cond` rows from h_cond (text and references), then `img` image rows
+    /// embedded from zb (BF16 latents), of `all_img` image rows in all.
+    pub fn rows_embed(&self, ctx: &Ctx, r: &Rows, h_cond: Option<&Dev>, cond: usize, zb: *const std::ffi::c_void,
+                      img: usize, all_img: usize) -> Result<()> {
+        let s = ctx.s;
+        if let Some(hc) = h_cond {
+            cuda::copy(r.h.ptr, hc.ptr, cond * DIM * 2, s)?;
+        }
+        let h_img = r.h.at(cond * DIM * 2);
+        ctx.gemm_as(img, all_img, zb, LATENT, self.input_w.ptr, DIM, LATENT, self.input_b.ptr, h_img, DIM)?;
+        ck!(cuda::ig_add2(img as i32, DIM as i32, h_img, self.e_img.at(DIM * 2), self.e_ref.ptr, s));
+        Ok(())
+    }
+
+    /// Split by rows, first half of a block: rows [r0, r0 + m) of the n-row sequence up to their Q, K and V quantized
+    /// into the full-sequence attention buffers (r1: r0 + m rounded up to 64, the sequence's padded end for the last
+    /// share).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows_pre(&self, ctx: &Ctx, base: *const u8, mods: *const f32, r: &Rows, r0: usize, r1: usize, n: usize,
+                    cs: *const f32) -> Result<()> {
+        let s = ctx.s;
+        let at = &self.at;
+        let p = |off| stack::ptr(base, off);
+        ck!(cuda::ig_rms_mod(r.m as i32, DIM as i32, r.h.ptr, p(at.an1), mods, EPS, null_mut(), r.xa.ptr, r.xs.f32(), s));
+        self.mm(ctx, r.m, r.xa.ptr, r.xs.f32(), base, at.qkv, r.big.ptr, 3 * DIM)?;
+        ck!(cuda::ig_attention8_prep(r.big.ptr, r0 as i32, r1 as i32, n as i32, HEADS as i32, p(at.nq), p(at.nk), cs, EPS,
+                                     r.qk.ptr, r.qk.bytes, r.vb.ptr, r.vb.bytes, s));
+        Ok(())
+    }
+
+    /// Split by rows, second half of a block, once every row's K and V are in: attention for the queries [r0, r1),
+    /// `attended` (to record an event once the attention buffers are free again), the output projection and the FFN.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows_post(&self, ctx: &Ctx, base: *const u8, mods: *const f32, r: &Rows, r0: usize, r1: usize, n: usize,
+                     attended: impl FnOnce() -> Result<()>) -> Result<()> {
+        let s = ctx.s;
+        let at = &self.at;
+        let p = |off| stack::ptr(base, off);
+        let (gate_msa, scale_mlp, gate_mlp) = unsafe { (mods.add(DIM), mods.add(2 * DIM), mods.add(3 * DIM)) };
+        let (mi, d) = (r.m as i32, DIM as i32);
+        ck!(cuda::ig_attention8_rows(r0 as i32, r1 as i32, n as i32, HEADS as i32, r.qk.ptr, r.vb.ptr, r.att.ptr, s));
+        attended()?;
+        ck!(cuda::ig_quant_rows(mi, d, r.att.ptr, r.xa.ptr, r.xs.f32(), s));
+        self.mm(ctx, r.m, r.xa.ptr, r.xs.f32(), base, at.o, r.y.ptr, DIM)?;
+        ck!(cuda::ig_residual(mi, d, r.h.ptr, r.y.ptr, p(at.an2), gate_msa, EPS, s));
+        for c0 in (0..r.m).step_by(r.chunk) {
+            let rows = r.chunk.min(r.m - c0);
+            let ri = rows as i32;
+            let (hr, yr) = (r.h.at(c0 * DIM * 2), r.y.at(c0 * DIM * 2));
+            ck!(cuda::ig_rms_mod(ri, d, hr, p(at.fn1), scale_mlp, EPS, null_mut(), r.xa.ptr, r.xs.f32(), s));
+            self.mm(ctx, rows, r.xa.ptr, r.xs.f32(), base, at.w13, r.big.ptr, 2 * FF)?;
+            ck!(cuda::ig_swiglu(ri, FF as i32, r.big.ptr, null_mut(), r.xa.ptr, r.xs.f32(), s));
+            self.mm(ctx, rows, r.xa.ptr, r.xs.f32(), base, at.w2, yr, DIM)?;
+            ck!(cuda::ig_residual(ri, d, hr, yr, p(at.fn2), gate_mlp, EPS, s));
+        }
+        Ok(())
+    }
+
+    /// Split by rows, end of a step: the velocity of the `img` image rows after `cond` others, of `all_img` in all, and the
+    /// Euler step of their latents z (FP32) and zb (BF16).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows_final(&self, ctx: &Ctx, r: &Rows, cond: usize, img: usize, all_img: usize, last: *const f32, z: *mut f32,
+                      dt: f32, zb: *mut std::ffi::c_void) -> Result<()> {
+        let s = ctx.s;
+        let h_img = r.h.at(cond * DIM * 2);
+        ck!(cuda::ig_layer_norm_mod(img as i32, DIM as i32, h_img, last, r.att.ptr, s));
+        ctx.gemm_as(img, all_img, r.att.ptr, DIM, self.final_w.ptr, LATENT, DIM, self.final_b.ptr, r.v.ptr, LATENT)?;
+        ck!(cuda::ig_euler((img * LATENT) as i64, z, r.v.ptr, dt, zb, s));
+        Ok(())
+    }
 }

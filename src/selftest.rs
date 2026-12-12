@@ -256,6 +256,27 @@ fn attention8(t: &mut T) -> Result<()> {
     ck!(cuda::ig_attention8(dqkv.ptr, out.ptr, n as i32, heads as i32, dgq.ptr, dgk.ptr, dcs.f32(), 1e-5, qkb.ptr, qk8,
                             vb.ptr, v8, s));
     let got = t.down16(&out, n * heads * d)?;
+
+    // Split across two GPUs: each quantizes its rows into the shared buffers, then computes its queries; the result
+    // must be the same bytes.
+    let out2 = Dev::new(n * heads * d * 2)?;
+    qkb.zero(s)?;
+    vb.zero(s)?;
+    let parts = [(0usize, 128usize), (128, n.next_multiple_of(64))];
+    for (r0, r1) in parts {
+        ck!(cuda::ig_attention8_prep(dqkv.at(r0 * stride * 2), r0 as i32, r1 as i32, n as i32, heads as i32, dgq.ptr,
+                                     dgk.ptr, dcs.f32(), 1e-5, qkb.ptr, qk8, vb.ptr, v8, s));
+    }
+    for (r0, r1) in parts {
+        ck!(cuda::ig_attention8_rows(r0 as i32, r1 as i32, n as i32, heads as i32, qkb.ptr, vb.ptr,
+                                     out2.at(r0 * heads * d * 2), s));
+    }
+    let split = t.down16(&out2, n * heads * d)?;
+    let same = split.iter().zip(&got).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+    println!("{} attention dit 8-bit in two row ranges gives the same bytes ({same} of {})",
+             if same == got.len() { "ok  " } else { "FAIL" }, got.len());
+    t.failed += (same != got.len()) as usize;
+
     ck!(cuda::ig_qk_norm_rope(n as i32, dqkv.ptr, stride as i32, heads as i32, heads as i32, d as i32, dgq.ptr, dgk.ptr,
                               dcs.f32(), 1e-5, s));
     ck!(cuda::ig_attention_dit(dqkv.ptr, want.ptr, n as i32, heads as i32, s));
