@@ -2,6 +2,7 @@
 use crate::{
     cuda::{self, Dev, Result},
     dit::{self, Dit},
+    gpus::{self, Card},
     split::Split,
     snapback,
     vae::REF_DIM,
@@ -66,11 +67,10 @@ pub struct Options {
     pub ram_layers: Option<usize>,
     /// GPU memory `auto` may plan for, in MiB; 0 means what is free at startup.
     pub vram_mib: usize,
-    pub device: i32,
-    /// Run the text encoder on this GPU, whole, instead of the main one.
-    pub text_device: Option<i32>,
-    /// Split the transformer's rows with this GPU (FP8, whole on both).
-    pub split_device: Option<i32>,
+    /// The lead GPU; None: the one with the fastest link to RAM (gpus.rs).
+    pub device: Option<i32>,
+    /// How more than one GPU is used.
+    pub multi_gpu: gpus::Mode,
 }
 
 /// What `Engine::load` chose from the options.
@@ -186,10 +186,11 @@ pub struct Image {
 pub struct Engine {
     pub opts: Options,
     pub placement: Placement,
+    /// Its GPU, and the one that helps with the split.
+    pub device: i32,
+    pub helper: Option<i32>,
     ctx: Ctx,
     te: TextEncoder,
-    /// The text encoder's GPU and context, when it is not the main one.
-    tdev: Option<(i32, Ctx)>,
     dit: Dit,
     split: Option<Split>,
     vae: Vae,
@@ -209,44 +210,97 @@ pub const MU: f64 = 1.25;
 pub const STD: f64 = 2.25;
 pub const ALPHA: f64 = 0.25;
 
-impl Engine {
-    pub fn load(opts: Options) -> Result<Engine> {
-        let t0 = Instant::now();
-        cuda::set_device(opts.device)?;
-        let ctx = Ctx::new()?;
-        let (major, minor) = cuda::compute_capability(opts.device)?;
-        let mut placement = place(&opts, major == 12, cuda::mem_info().0)?;
-        if opts.text_device.is_some() {
-            placement.text_ram_layers = 0; // whole on its own GPU
+/// The engines for the server: one, on the lead GPU and split with a second when one can help, or with
+/// `--multi-gpu parallel` one per GPU, each taking its own requests.
+pub fn load_engines(opts: Options) -> Result<Vec<Engine>> {
+    let cards = gpus::cards(opts.multi_gpu, opts.device)?;
+    if opts.multi_gpu != gpus::Mode::Parallel || cards.len() == 1 {
+        let e = Engine::load_on(opts, &cards[0], &cards[1..])?;
+        gpus::release(&cards, &[Some(e.device), e.helper].into_iter().flatten().collect::<Vec<_>>())?;
+        return Ok(vec![e]);
+    }
+    let mut engines = vec![Engine::load_on(opts.clone(), &cards[0], &[])?];
+    let pinned = engines[0].host_bytes();
+    for c in &cards[1..] {
+        if let Some(avail) = gpus::ram_available().filter(|&a| a < pinned + (2 << 30)) {
+            eprintln!("{} left out: {:.1} GB of RAM available, and each engine pins {:.1} GB", c.label(),
+                      avail as f64 / 1e9, pinned as f64 / 1e9);
+            continue;
         }
+        match Engine::load_on(opts.clone(), c, &[]) {
+            Ok(e) => engines.push(e),
+            Err(e) => {
+                cuda::clear_error();
+                eprintln!("{} left out: {e}", c.label());
+            }
+        }
+    }
+    gpus::release(&cards, &engines.iter().map(|e| e.device).collect::<Vec<_>>())?;
+    eprintln!("parallel: {} engines (GPU {}), one request each at a time", engines.len(),
+              engines.iter().map(|e| e.device.to_string()).collect::<Vec<_>>().join(", GPU "));
+    Ok(engines)
+}
+
+impl Engine {
+    /// One engine, for `generate` and `bench`: on the lead GPU, split with a second when one can help (`parallel`
+    /// counts as `split` here).
+    pub fn load(opts: Options) -> Result<Engine> {
+        let mut opts = opts;
+        if opts.multi_gpu == gpus::Mode::Parallel {
+            opts.multi_gpu = gpus::Mode::Split;
+        }
+        Ok(load_engines(opts)?.remove(0))
+    }
+
+    /// An engine on `lead`; the first of `helpers` that can take a share of every image splits it with `lead`.
+    fn load_on(opts: Options, lead: &Card, helpers: &[Card]) -> Result<Engine> {
+        let t0 = Instant::now();
+        let device = lead.index;
+        cuda::set_device(device)?;
+        let ctx = Ctx::new()?;
+        let (major, minor) = cuda::compute_capability(device)?;
+        let placement = place(&opts, major == 12, cuda::mem_info().0)?;
         let p = &placement;
         eprintln!(
-            "sm_{major}{minor}, memory {}: text encoder {:?} with {}/{} layers in RAM, transformer {:?} with {}/{} \
+            "{}, sm_{major}{minor}, memory {}: text encoder {:?} with {}/{} layers in RAM, transformer {:?} with {}/{} \
              layers in RAM",
-            p.memory.name(), opts.text, p.text_ram_layers, crate::text::LAYERS, p.dit, p.dit_ram_layers,
+            lead.label(), p.memory.name(), opts.text, p.text_ram_layers, crate::text::LAYERS, p.dit, p.dit_ram_layers,
             schedule::LAYERS
         );
-        let (te, tdev) = match opts.text_device {
-            Some(td) => {
-                cuda::set_device(td)?;
-                let tctx = Ctx::new()?;
-                let te = TextEncoder::load(&opts.model, opts.text, 0)?;
-                cuda::set_device(opts.device)?;
-                eprintln!("text encoder on GPU {td}");
-                (te, Some((td, tctx)))
-            }
-            None => (TextEncoder::load(&opts.model, opts.text, p.text_ram_layers)?, None),
-        };
+        let te = TextEncoder::load(&opts.model, opts.text, p.text_ram_layers)?;
         let dit = Dit::load(&opts.model, p.dit, p.dit_ram_layers, &ctx)?;
-        let split = match opts.split_device {
-            Some(sd) if p.dit == Format::Fp8 && p.dit_ram_layers == 0 => {
-                let sp = Split::load(&opts.model, p.dit, opts.device, sd)?;
-                eprintln!("transformer rows split with GPU {sd}");
-                Some(sp)
+        let mut split = None;
+        let mut helper = None;
+        if !helpers.is_empty() {
+            if p.dit != Format::Fp8 {
+                eprintln!("one GPU: the split needs the FP8 transformer (sm_120 cards)");
+            } else if p.dit_ram_layers > 0 {
+                eprintln!("one GPU: memory {} keeps transformer layers in RAM; the split needs them all on the GPU",
+                          p.memory.name());
+            } else {
+                for c in helpers {
+                    let why = match gpus::unfit_helper(lead, c, dit.device_bytes())? {
+                        Some(why) => why,
+                        None => match Split::load(&opts.model, p.dit, lead, c) {
+                            Ok(sp) => {
+                                let pct = |side: usize| 100.0 * sp.share(side * side / 256 + 128);
+                                eprintln!("split: GPU {device} computes {:.0}% of the rows at 1024x1024, {:.0}% at \
+                                           2048x2048; {} the rest", pct(1024), pct(2048), c.label());
+                                split = Some(sp);
+                                helper = Some(c.index);
+                                break;
+                            }
+                            Err(e) => {
+                                cuda::clear_error();
+                                e
+                            }
+                        },
+                    };
+                    eprintln!("{} stays out of the split: {why}", c.label());
+                }
+                cuda::set_device(device)?;
             }
-            Some(_) => return Err("a split needs the FP8 transformer whole on the GPU".into()),
-            None => None,
-        };
+        }
         let vae = Vae::load(&opts.model)?;
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
@@ -261,9 +315,9 @@ impl Engine {
         );
         // In `auto` with the whole transformer on the GPU, PCIe idles while it denoises: text encoder layers are
         // uploaded into spare VRAM then, so the next prompt copies fewer. Planned for a 1024 x 1024 request first.
-        let text_cache = p.memory == Memory::Auto && p.dit_ram_layers == 0 && p.text_ram_layers > 0 && tdev.is_none();
-        let mut engine = Engine { opts, placement, ctx, te, tdev, dit, split, vae, mods: HashMap::new(), text_cache, need: HashMap::new(),
-                                  load_ms };
+        let text_cache = p.memory == Memory::Auto && p.dit_ram_layers == 0 && p.text_ram_layers > 0;
+        let mut engine = Engine { opts, placement, device, helper, ctx, te, dit, split, vae, mods: HashMap::new(),
+                                  text_cache, need: HashMap::new(), load_ms };
         if text_cache {
             let need = engine.need_estimate(1024, 1024, 0, 64);
             let budget = engine.cache_budget(cuda::mem_info().0.saturating_sub(need), need);
@@ -273,6 +327,11 @@ impl Engine {
         }
         engine.load_ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok(engine)
+    }
+
+    /// Pinned RAM its weights hold.
+    pub fn host_bytes(&self) -> usize {
+        self.te.host_bytes() + self.dit.host_bytes()
     }
 
     /// Bytes beyond the weights a request is expected to need at its peak, before one of its shape has run:
@@ -378,23 +437,7 @@ impl Engine {
         let base = cuda::live_bytes() - cached_text;
         let (free, total) = cuda::mem_info();
         cuda::reset_peak();
-        let feats = match &self.tdev {
-            Some((td, tctx)) => {
-                cuda::set_device(*td)?;
-                let f = self.te.encode(tctx, &ids)?;
-                cuda::sync(tctx.s)?;
-                cuda::set_device(self.opts.device)?;
-                let out = Dev::temp(f.bytes, s)?;
-                cuda::copy_peer(out.ptr, self.opts.device, f.ptr, *td, f.bytes, s)?;
-                cuda::sync(s)?;
-                cuda::set_device(*td)?;
-                drop(f);
-                cuda::sync(tctx.s)?;
-                cuda::set_device(self.opts.device)?;
-                out
-            }
-            None => self.te.encode(&self.ctx, &ids)?,
-        };
+        let feats = self.te.encode(&self.ctx, &ids)?;
         cuda::sync(s)?;
         let peak_text = cuda::peak_bytes();
         let mut used = peak_text - base - cached_text;
@@ -456,11 +499,14 @@ impl Engine {
                 }
                 on_step(j, steps)
             };
-            match &mut self.split {
-                Some(sp) if Split::boundary(run.n_cond, run.n_img()).is_some() => {
+            let split = match &mut self.split {
+                Some(sp) if sp.boundary(run.n_cond, run.n_img()).is_some() => {
                     sp.sample(&mut self.dit, &self.ctx, &run, &mut step)?
                 }
-                _ => self.dit.sample(&self.ctx, &run, &mut step)?,
+                _ => false,
+            };
+            if !split {
+                self.dit.sample(&self.ctx, &run, &mut step)?;
             }
             filled?;
             cuda::sync(s)?;

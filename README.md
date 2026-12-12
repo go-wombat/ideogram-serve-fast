@@ -48,26 +48,40 @@ The weights wait in pinned RAM instead: 13.9 GB for the text encoder and 9.2 GB 
 
 ## Two GPUs
 
-With `IDEOGRAM_GPU=0,1` the container sees both cards, numbered 0 and 1, and one of these settings puts the second
-to work:
-
-- `IDEOGRAM_SPLIT_DEVICE=1`: both GPUs hold the FP8 transformer and each computes half of every image, swapping
-  attention keys and values at every layer. The picture is the same as on one GPU, byte for byte.
-- `IDEOGRAM_TEXT_DEVICE=1`: the second GPU holds the whole text encoder (13 GB), so the prompt takes 0.04 s and the
-  first GPU needs 10 GB.
+With two GPUs the server uses both for every request; there is nothing to set. Each holds the FP8 transformer and
+computes a share of every image, and they swap attention keys and values at every layer. The image is the same as
+on one GPU, byte for byte.
 
 Two RTX 5060 Ti, the second in a PCIe 4.0 x4 slot, `auto`, one request at a time:
 
 | | 512×512 | 1024×1024 | 2048×2048 | Edit, 1024×1024, first request |
 | --- | :---: | :---: | :---: | :---: |
 | One GPU | 2.6 s | 8.5 s | 43.4 s | 11.8 s |
-| `IDEOGRAM_SPLIT_DEVICE=1` | 2.3 s | **6.9 s** | **31.0 s** | **9.6 s** |
-| `IDEOGRAM_TEXT_DEVICE=1` | **2.0 s** | 7.9 s | 42.4 s | 10.9 s |
+| Two GPUs | **2.2 s** | **6.7 s** | **29.9 s** | **9.6 s** |
+
+The server decides at start and says what it chose in its log:
+
+- The card with the fastest link to RAM leads: it also runs the text encoder, which streams from RAM, and the VAE.
+- Each card computes the share of the rows it finishes in the same time as the other: by multiprocessors, and fewer
+  for the card on the slower link, since both cards' copies cross it (64% and 36% at 1024×1024 on the pair above).
+- A second card that cannot help stays out, with one line saying why: not an sm_120 card (RTX 50, RTX PRO Blackwell),
+  a link under 5 GB/s (an x4 PCIe 3.0 or x1 slot, where the copies would cost what it saves), under half the lead's
+  multiprocessors, too little free memory, or `balanced` and `minimal`, which keep the transformer in RAM.
+- When another program has taken the second card's memory, a request it has no room for runs on the lead alone.
+
+Two settings change it:
+
+- `IDEOGRAM_GPU=0` gives the container one card (numbered as `nvidia-smi` shows them), for example to keep the other
+  free.
+- `IDEOGRAM_MULTI_GPU=parallel` runs one request per card instead, for many users at once: two requests run side by
+  side, each about as fast as on one card, but one request alone is no faster. On the pair above two 1024×1024
+  requests at once finish in 9.4 s, against 13.4 s one after the other with the split. Each card keeps its own text
+  encoder in RAM, 14 GB more per card.
 
 GeForce cards have no peer access, so the keys and values travel through RAM. The x4 slot carries 4.9 GB/s each way
-when both directions are busy, which is what stops the split at 1.23× for 1024×1024 and 1.4× for 2048×2048; with both
-cards on the CPU's lanes it should do better. For many users at once, one server per GPU is the better use: two
-requests in parallel, each as fast as alone.
+when both directions are busy, which holds the pair above to 1.27× at 1024×1024 and 1.45× at 2048×2048;
+two cards on the CPU's own lanes should do better, but that is not measured. The text encoder on the second card
+instead was tried and left out: faster only at 512×512, and it does not fit beside the split on 16 GB cards.
 
 ## Compared with the reference pipelines
 
@@ -224,9 +238,9 @@ the command. `GET /health` shows the active ones.
 | `IDEOGRAM_PUBLIC_URL` | `--public-url` | the request's host | Base of the returned image URLs, for servers behind a proxy. |
 | `IDEOGRAM_MAX_QUEUE` | `--max-queue` | `16` | Requests waiting or running before 429. |
 | `IDEOGRAM_KEEP_IMAGES_MIB` | `--keep-images-mib` | `512` | Memory for the generated images behind the `url` fields. |
-| `IDEOGRAM_GPU` | `--device` | `0` | GPU to use; `0,1` gives the container two ([Two GPUs](#two-gpus)). |
-| `IDEOGRAM_SPLIT_DEVICE` | `--split-device` | none | A second GPU that computes half of every image. |
-| `IDEOGRAM_TEXT_DEVICE` | `--text-device` | none | A second GPU that holds the whole text encoder. |
+| `IDEOGRAM_GPU` | | `all` | GPUs the container gets: `all`, or numbers as `nvidia-smi` shows them (`0`, `0,1`). |
+| `IDEOGRAM_MULTI_GPU` | `--multi-gpu` | `split` | With two GPUs: `split` computes every image on both, `parallel` runs one request per GPU, `off` uses one ([Two GPUs](#two-gpus)). |
+| `IDEOGRAM_DEVICE` | `--device` | the fastest link | The lead GPU, numbered among the container's GPUs. |
 | `IDEOGRAM_MODEL` | `--model` | `ideogram-4.6-dev` | Checkpoint folder under `models/` (the flag takes a path). |
 
 ### Memory modes
@@ -252,8 +266,10 @@ Other commands: `generate`, `bench` (timings and memory as JSON lines), `selftes
   Ti. Other GPUs run the transformer in BF16 through cuBLASLt.
 - **8-bit attention.** With the FP8 transformer, QK^T runs in INT8 and P·V in FP8 on the same 4× faster tensor cores
   (140 TFLOPS against 44 for BF16), with the QK norm and RoPE fused into the quantization.
-- **Two GPUs.** Every block works row by row except attention, so each GPU runs half of the rows; each quantizes its
-  rows' keys and values as one GPU would, packs them and copies them to the other through pinned RAM in chunks.
+- **Two GPUs.** Every block works row by row except attention, so each GPU runs a share of the rows; each quantizes
+  its rows' keys and values as one GPU would, packs them and copies them to the other through pinned RAM in chunks.
+  The shares even out the cards' speeds and links: the card on the slower link gets fewer rows, since both cards'
+  copies cross it.
 - **Weight streaming.** The text encoder and transformer layers stay in pinned RAM and stream into two GPU slots
   while the previous layer computes. In `auto`, text encoder layers also wait in spare VRAM between requests,
   uploaded while the transformer computes.

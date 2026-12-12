@@ -5,15 +5,23 @@
 //! (GeForce cards have no peer access; 2D copies of 2 KB rows into a GPU run at half speed), in chunks of heads so that
 //! the hops overlap; then each computes attention for its own queries over all keys.
 //! s is a multiple of 64, so V's per-32-key scales and the query tiles fall as on one GPU.
+//! Where s falls changes the time, not the image: each GPU gets the rows it finishes in the same time as the other.
 use crate::{
     cuda::{self, Event, Pinned, Result, Stream},
     dit::{Dit, Rows, HEAD, HEADS, LATENT},
+    gpus::Card,
     schedule::{DIM, LAYERS},
     stack::Ctx,
 };
 
 /// Chunks of heads per copy (18 heads: 6 each).
 const CHUNKS: usize = 3;
+
+/// One row through one layer on a 36-multiprocessor card (RTX 5060 Ti), in microseconds: ROW_US, plus ROW_US_PER_ROW
+/// for every row of the sequence it attends to. Measured: 4.36 at 1024x1024, 6.08 at 2048x2048 (one GPU, FP8).
+const REF_SMS: f64 = 36.0;
+const ROW_US: f64 = 3.77;
+const ROW_US_PER_ROW: f64 = 1.40e-4;
 
 /// One GPU's streams and events for the copies.
 struct Side {
@@ -56,6 +64,9 @@ pub struct Split {
     pub ctx: Ctx,
     pub dit: Dit,
     sides: [Side; 2],
+    /// Each GPU's speed against a 36-multiprocessor card, and its link from RAM (GB/s).
+    speed: [f64; 2],
+    link: [f64; 2],
 }
 
 /// Where K, its scales, V^T and its scales sit in the attention buffers (bytes from their starts).
@@ -96,30 +107,45 @@ fn chunk_offsets(lay: Layout, a: usize, b: usize) -> [usize; CHUNKS + 1] {
 }
 
 impl Split {
-    /// Loads the transformer onto `device` as well (whole, in `fmt`), from `model`.
-    pub fn load(model: &std::path::Path, fmt: crate::stack::Format, main: i32, device: i32) -> Result<Split> {
-        cuda::set_device(device)?;
+    /// Loads the transformer onto `helper` as well (whole, in `fmt`), from `model`, to split with `main`.
+    pub fn load(model: &std::path::Path, fmt: crate::stack::Format, main: &Card, helper: &Card) -> Result<Split> {
+        cuda::set_device(helper.index)?;
         let ctx = Ctx::new()?;
         let dit = Dit::load(model, fmt, 0, &ctx)?;
-        let sides = [Side::new(main)?, Side::new(device)?];
-        cuda::set_device(main)?;
-        Ok(Split { ctx, dit, sides })
+        let sides = [Side::new(main.index)?, Side::new(helper.index)?];
+        cuda::set_device(main.index)?;
+        let speed = [main.sms as f64 / REF_SMS, helper.sms as f64 / REF_SMS];
+        Ok(Split { ctx, dit, sides, speed, link: [main.link, helper.link] })
+    }
+
+    /// The main GPU's share of an n-row sequence, so that both finish a layer together. Rows take time by the GPU's
+    /// multiprocessors, and every row of the helper's costs it more where its link is slower than the main GPU's:
+    /// its own rows' keys and values and the main GPU's both cross it. On two RTX 5060 Ti, x16 and x4, this gives
+    /// 0.64 at 1024x1024 and 0.60 at 2048x2048, where a sweep measured the best steps at 0.63 and 0.60.
+    pub fn share(&self, n: usize) -> f64 {
+        let row = ROW_US + ROW_US_PER_ROW * n as f64;
+        let (main, helper) = (row / self.speed[0], row / self.speed[1]);
+        let bytes = stage_bytes(0, 64) as f64 / 64.0;
+        let link = 2.0 * bytes * (1.0 / self.link[1] - 1.0 / self.link[0]) / 1e3; // bytes / (GB/s) = ns
+        ((helper + link) / (main + helper)).clamp(0.2, 0.8)
     }
 
     /// First row of the second GPU's share, if the split works for this sequence: both shares need rows, and the
-    /// first one all of the text and reference rows.
-    pub fn boundary(n_cond: usize, n_img: usize) -> Option<usize> {
+    /// first one all of the text and reference rows. Any multiple of 64 gives the same image.
+    pub fn boundary(&self, n_cond: usize, n_img: usize) -> Option<usize> {
         let n = n_cond + n_img;
-        let s = (n / 2).next_multiple_of(64);
-        (s >= n_cond && s < n).then_some(s)
+        let s = ((n as f64 * self.share(n)) as usize).next_multiple_of(64).max((n_cond + 1).next_multiple_of(64));
+        (s < n).then_some(s)
     }
 
     /// All sampling steps for `run` (set up on the main GPU by dit0.begin); leaves the latents in run.z there.
+    /// Ok(false), with nothing done, when the second GPU is short of memory for this request (another process took
+    /// some): the caller runs it on the main GPU alone.
     pub fn sample(&mut self, dit0: &mut Dit, ctx0: &Ctx, run: &crate::dit::Run, mut on_step: impl FnMut(usize))
-                  -> Result<()> {
+                  -> Result<bool> {
         let (n_cond, n_img) = (run.n_cond, run.n_img());
         let n = n_cond + n_img;
-        let s = Split::boundary(n_cond, n_img).ok_or("this sequence cannot be split")?;
+        let s = self.boundary(n_cond, n_img).ok_or("this sequence cannot be split")?;
         let npad = n.next_multiple_of(64);
         let (mut k, mut sk, mut vt, mut sf) = (0, 0, 0, 0);
         unsafe { cuda::ig_attention8_layout(n as i32, HEADS as i32, &mut k, &mut sk, &mut vt, &mut sf) };
@@ -128,31 +154,49 @@ impl Split {
         let img = [s - n_cond, n - s];
         let steps = run.dts.len();
         let (main, other) = (self.sides[0].device, self.sides[1].device);
-        for (i, side) in self.sides.iter_mut().enumerate() {
-            let need = stage_bytes(range[i].0, range[i].1);
-            for st in side.stage.iter_mut() {
-                if st.as_ref().is_none_or(|p| p.bytes < need) {
-                    *st = Some(Pinned::portable(need)?);
+        let offs = [chunk_offsets(lay, range[0].0, range[0].1), chunk_offsets(lay, range[1].0, range[1].1)];
+
+        // The staging and the second GPU's buffers: its rope table, modulations, its image rows' latents.
+        let s1 = self.ctx.s;
+        let helper = (|| -> Result<_> {
+            for (i, side) in self.sides.iter_mut().enumerate() {
+                let need = stage_bytes(range[i].0, range[i].1);
+                for st in side.stage.iter_mut() {
+                    if st.as_ref().is_none_or(|p| p.bytes < need) {
+                        *st = None;
+                        *st = Some(Pinned::portable(need)?);
+                    }
                 }
             }
-        }
-
-        // The second GPU's inputs: rope table, modulations, and its image rows' latents.
-        cuda::set_device(other)?;
-        let s1 = self.ctx.s;
-        let dup = |src: &cuda::Dev, off: usize, bytes: usize| -> Result<cuda::Dev> {
-            let d = cuda::Dev::temp(bytes, s1)?;
-            cuda::copy_peer(d.ptr, other, src.at(off), main, bytes, s1)?;
-            Ok(d)
+            cuda::set_device(other)?;
+            let dup = |src: &cuda::Dev, off: usize, bytes: usize| -> Result<cuda::Dev> {
+                let d = cuda::Dev::temp(bytes, s1)?;
+                cuda::copy_peer(d.ptr, other, src.at(off), main, bytes, s1)?;
+                Ok(d)
+            };
+            let cs1 = dup(&run.cs, 0, run.cs.bytes)?;
+            let mods1 = dup(&run.mods, 0, run.mods.bytes)?;
+            let last1 = dup(&run.last, 0, run.last.bytes)?;
+            let z1 = dup(&run.z, img[0] * LATENT * 4, img[1] * LATENT * 4)?;
+            let zb1 = dup(&run.zb, img[0] * LATENT * 2, img[1] * LATENT * 2)?;
+            let rows1 = Rows::new(n - s, img[1], n, s1)?;
+            let (send1, recv1) = (cuda::Dev::temp(offs[1][CHUNKS], s1)?, cuda::Dev::temp(offs[0][CHUNKS], s1)?);
+            cuda::sync(s1)?;
+            Ok((cs1, mods1, last1, z1, zb1, rows1, send1, recv1))
+        })();
+        let (cs1, mods1, last1, z1, zb1, rows1, send1, recv1) = match helper {
+            Ok(b) => b,
+            Err(e) => {
+                cuda::set_device(main)?;
+                if !e.contains("CUDA error 2 (") {
+                    return Err(e);
+                }
+                cuda::clear_error();
+                eprintln!("GPU {other} is short of memory for this request ({e}): GPU {main} runs it alone");
+                return Ok(false);
+            }
         };
-        let cs1 = dup(&run.cs, 0, run.cs.bytes)?;
-        let mods1 = dup(&run.mods, 0, run.mods.bytes)?;
-        let last1 = dup(&run.last, 0, run.last.bytes)?;
-        let z1 = dup(&run.z, img[0] * LATENT * 4, img[1] * LATENT * 4)?;
-        let zb1 = dup(&run.zb, img[0] * LATENT * 2, img[1] * LATENT * 2)?;
-        let rows1 = Rows::new(n - s, img[1], n, s1)?;
-        let offs = [chunk_offsets(lay, range[0].0, range[0].1), chunk_offsets(lay, range[1].0, range[1].1)];
-        let (send1, recv1) = (cuda::Dev::temp(offs[1][CHUNKS], s1)?, cuda::Dev::temp(offs[0][CHUNKS], s1)?);
+        cuda::set_device(other)?;
         self.dit.stack.start(steps * LAYERS)?;
         cuda::set_device(main)?;
         let rows0 = Rows::new(s, img[0], n, ctx0.s)?;
@@ -264,6 +308,6 @@ impl Split {
         drop((rows1, send1, recv1, cs1, mods1, last1, z1, zb1));
         cuda::sync(self.ctx.s)?;
         cuda::set_device(main)?;
-        Ok(())
+        Ok(true)
     }
 }

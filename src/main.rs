@@ -1,6 +1,7 @@
 //! ideogram-serve: Rust + CUDA inference for Ideogram 4.6 dev.
 mod cuda;
 mod dit;
+mod gpus;
 mod host;
 mod http;
 mod kbench;
@@ -43,9 +44,8 @@ options:
   --vram-mib N       GPU memory auto may plan for (default: what is free at startup)
   --precision auto|fp8|bf16  transformer (default auto: FP8 on SM120, BF16 elsewhere)
   --text-precision bf16|fp8  text encoder weights (default bf16)
-  --device N         CUDA device (default 0)
-  --text-device N    run the text encoder, whole, on this GPU
-  --split-device N   split the transformer's rows with this GPU
+  --multi-gpu split|parallel|off  more than one GPU: each request on two (default), one request per GPU, or one GPU
+  --device N         the lead GPU (default: the one with the fastest link to RAM)
 
 Every option can also be set as IDEOGRAM_<NAME>, e.g. IDEOGRAM_MEMORY=minimal or IDEOGRAM_API_KEY.";
 
@@ -98,9 +98,8 @@ fn options(o: &HashMap<String, String>) -> Result<Options, String> {
             Some(ram_layers.parse().map_err(|_| format!("bad value for --ram-layers: {ram_layers}"))?)
         },
         vram_mib: setting(o, "vram-mib", 0)?,
-        device: setting(o, "device", 0)?,
-        text_device: device_opt(o, "text-device")?,
-        split_device: device_opt(o, "split-device")?,
+        device: device_opt(o, "device")?,
+        multi_gpu: gpus::Mode::parse(&setting(o, "multi-gpu", "split".to_string())?)?,
     })
 }
 
@@ -163,8 +162,7 @@ fn run() -> Result<(), String> {
                 max_queue: setting(&o, "max-queue", 16)?,
                 keep_images_bytes: setting::<usize>(&o, "keep-images-mib", 512)? << 20,
             };
-            let engine = Engine::load(options(&o)?)?;
-            http::serve(engine, cfg)
+            http::serve(pipeline::load_engines(options(&o)?)?, cfg)
         }
         "selftest" => selftest::run(get(&o, "device", 0)?),
         "kbench" => kbench::run(get(&o, "device", 0)?, get(&o, "tokens", 4135)?, get(&o, "reps", 10)?),
@@ -218,7 +216,7 @@ fn bench(o: &HashMap<String, String>) -> Result<(), String> {
                 "dit": format!("{:?}", engine.placement.dit), "text": format!("{:?}", opts.text),
                 "memory": engine.placement.memory.name(), "text_ram_layers": engine.placement.text_ram_layers,
                 "dit_ram_layers": engine.placement.dit_ram_layers,
-                "device": opts.device, "tokens": t.tokens,
+                "device": engine.device, "split_device": engine.helper, "tokens": t.tokens,
                 "text_ms": t.text_ms, "prep_ms": t.prep_ms, "steps_ms": t.steps_ms,
                 "step_ms": t.steps_ms / req.steps as f64, "decode_ms": t.decode_ms, "total_ms": t.total_ms,
                 "wall_ms": wall, "peak_buffers_mib": t.peak_buffers as f64 / 1048576.0,

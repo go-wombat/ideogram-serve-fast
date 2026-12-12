@@ -15,6 +15,9 @@ type M = *mut c_void;
 unsafe extern "C" {
     fn cudaSetDevice(device: i32) -> i32;
     fn cudaGetDevice(device: *mut i32) -> i32;
+    fn cudaGetDeviceCount(count: *mut i32) -> i32;
+    fn cudaGetDeviceProperties(prop: *mut u8, device: i32) -> i32;
+    fn cudaDeviceReset() -> i32;
     fn cudaMalloc(p: *mut M, bytes: usize) -> i32;
     fn cudaFree(p: M) -> i32;
     fn cudaMallocAsync(p: *mut M, bytes: usize, stream: Stream) -> i32;
@@ -125,6 +128,35 @@ pub fn device() -> usize {
     let mut d = 0;
     unsafe { cudaGetDevice(&mut d) };
     d as usize
+}
+
+/// GPUs this process can see.
+pub fn device_count() -> Result<i32> {
+    let mut n = 0;
+    ck!(cudaGetDeviceCount(&mut n));
+    Ok(n)
+}
+
+/// The device's name, e.g. "NVIDIA GeForce RTX 5060 Ti" (the first field of cudaDeviceProp).
+pub fn device_name(device: i32) -> String {
+    let mut prop = vec![0u8; 16 << 10];
+    if unsafe { cudaGetDeviceProperties(prop.as_mut_ptr(), device) } != 0 {
+        return format!("GPU {device}");
+    }
+    let end = prop[..256].iter().position(|&b| b == 0).unwrap_or(256);
+    String::from_utf8_lossy(&prop[..end]).into_owned()
+}
+
+/// Streaming multiprocessors.
+pub fn sm_count(device: i32) -> Result<i32> {
+    let mut n = 0;
+    ck!(cudaDeviceGetAttribute(&mut n, 16, device));
+    Ok(n)
+}
+
+/// Drops this process's context on the current device, and everything in it.
+pub fn reset_device() {
+    unsafe { cudaDeviceReset() };
 }
 
 /// The device's compute capability, e.g. (12, 0) for RTX 50 and RTX PRO Blackwell.

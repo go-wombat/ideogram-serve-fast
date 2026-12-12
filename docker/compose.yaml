@@ -18,9 +18,9 @@ services:
       IDEOGRAM_PUBLIC_URL: "${IDEOGRAM_PUBLIC_URL:-}"
       IDEOGRAM_MAX_QUEUE: "${IDEOGRAM_MAX_QUEUE:-16}"
       IDEOGRAM_KEEP_IMAGES_MIB: "${IDEOGRAM_KEEP_IMAGES_MIB:-512}"
-      # With IDEOGRAM_GPU=0,1: a second GPU for half of every image, or for the text encoder (see README, Two GPUs).
-      IDEOGRAM_SPLIT_DEVICE: "${IDEOGRAM_SPLIT_DEVICE:-}"
-      IDEOGRAM_TEXT_DEVICE: "${IDEOGRAM_TEXT_DEVICE:-}"
+      # Two GPUs (README): split, each request on both (default); parallel, one request per GPU; off.
+      IDEOGRAM_MULTI_GPU: "${IDEOGRAM_MULTI_GPU:-split}"
+      IDEOGRAM_DEVICE: "${IDEOGRAM_DEVICE:-}"
       # GPU numbers in PCI order, as nvidia-smi shows them.
       CUDA_DEVICE_ORDER: PCI_BUS_ID
     volumes:
@@ -30,6 +30,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["${IDEOGRAM_GPU:-0}"]
+              # Which GPUs the container gets: all, or numbers as nvidia-smi shows them (0, or 0,1).
+              device_ids: ["${IDEOGRAM_GPU:-all}"]
               capabilities: [gpu]
     restart: unless-stopped

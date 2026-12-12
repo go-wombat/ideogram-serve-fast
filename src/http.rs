@@ -91,40 +91,53 @@ struct State {
     health: String,
 }
 
-pub fn serve(mut engine: Engine, cfg: Config) -> Result<(), String> {
-    let p = &engine.placement;
+pub fn serve(engines: Vec<Engine>, cfg: Config) -> Result<(), String> {
+    let e0 = &engines[0];
+    let p = &e0.placement;
     let health = json!({
         "status": "ok", "model": "Ideogram 4.6 dev", "memory": p.memory.name(),
-        "precision": format!("{:?}", p.dit).to_lowercase(), "text_precision": format!("{:?}", engine.opts.text).to_lowercase(),
-        "ram_layers": p.dit_ram_layers, "text_ram_layers": p.text_ram_layers, "device": engine.opts.device,
-        "split_device": engine.opts.split_device, "text_device": engine.opts.text_device,
+        "precision": format!("{:?}", p.dit).to_lowercase(), "text_precision": format!("{:?}", e0.opts.text).to_lowercase(),
+        "ram_layers": p.dit_ram_layers, "text_ram_layers": p.text_ram_layers, "device": e0.device,
+        "multi_gpu": e0.opts.multi_gpu.name(), "split_device": e0.helper,
+        "devices": engines.iter().map(|e| e.device).collect::<Vec<_>>(),
         "max_queue": cfg.max_queue, "api_key_required": cfg.api_key.is_some(),
     })
     .to_string();
     let (tx, rx) = mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
     let queued = Arc::new(AtomicUsize::new(0));
-    let worker_queued = queued.clone();
-    std::thread::spawn(move || {
-        if let Err(e) = crate::cuda::set_device(engine.opts.device) {
-            eprintln!("worker: {e}");
-            return;
-        }
-        for job in rx {
-            let out = engine.generate(&job.req, |_, _| {});
-            match &out {
-                Ok(imgs) => {
-                    for img in imgs {
-                        let t = &img.timings;
-                        eprintln!("{}x{} seed {}: {} tokens, {:.0} ms (text {:.0}, steps {:.0}, decode {:.0})", img.width,
-                                  img.height, img.seed, t.tokens, t.total_ms, t.text_ms, t.steps_ms, t.decode_ms);
-                    }
-                }
-                Err(e) => eprintln!("request failed: {e}"),
+    let several = engines.len() > 1;
+    // One worker per engine; each takes the next request when it is free.
+    for mut engine in engines {
+        let (rx, worker_queued) = (rx.clone(), queued.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = crate::cuda::set_device(engine.device) {
+                eprintln!("worker: {e}");
+                return;
             }
-            worker_queued.fetch_sub(1, SeqCst);
-            let _ = job.reply.send(out);
-        }
-    });
+            let gpu = if several { format!("GPU {}: ", engine.device) } else { String::new() };
+            loop {
+                let job = match rx.lock().map(|r| r.recv()) {
+                    Ok(Ok(job)) => job,
+                    _ => return,
+                };
+                let out = engine.generate(&job.req, |_, _| {});
+                match &out {
+                    Ok(imgs) => {
+                        for img in imgs {
+                            let t = &img.timings;
+                            eprintln!("{gpu}{}x{} seed {}: {} tokens, {:.0} ms (text {:.0}, steps {:.0}, decode {:.0})",
+                                      img.width, img.height, img.seed, t.tokens, t.total_ms, t.text_ms, t.steps_ms,
+                                      t.decode_ms);
+                        }
+                    }
+                    Err(e) => eprintln!("{gpu}request failed: {e}"),
+                }
+                worker_queued.fetch_sub(1, SeqCst);
+                let _ = job.reply.send(out);
+            }
+        });
+    }
     let st = Arc::new(State {
         tx: Mutex::new(tx),
         cfg,
