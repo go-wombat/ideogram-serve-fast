@@ -5,8 +5,7 @@ on NVIDIA GPUs from Ampere to Blackwell.
 
 Text to image and image editing. One Docker image. No Python or PyTorch required.
 
-**1024×1024 in 8.5 s on a 16 GB card, [6.7 s on two](#two-gpus) and 3.1 s on an RTX 5090.
-[Up to 31× less VRAM.](#gpu-memory)**
+**Up to 15× faster than Diffusers. [Up to 31× less VRAM.](#gpu-memory)**
 
 ![Four 1024×1024 images from ideogram-serve-fast: a travel poster, a chalkboard menu, a watercolor fox and a product shot](docs/samples.jpg)
 
