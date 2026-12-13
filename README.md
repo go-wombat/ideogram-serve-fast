@@ -5,7 +5,8 @@ on NVIDIA GPUs from Ampere to Blackwell.
 
 Text to image and image editing. One Docker image. No Python or PyTorch required.
 
-**1024×1024 in 8.5 s on a 16 GB card and in 3.1 s on an RTX 5090. [Up to 31× less VRAM.](#gpu-memory)**
+**1024×1024 in 8.5 s on a 16 GB card, [6.7 s on two](#two-gpus) and 3.1 s on an RTX 5090.
+[Up to 31× less VRAM.](#gpu-memory)**
 
 ![Four 1024×1024 images from ideogram-serve-fast: a travel poster, a chalkboard menu, a watercolor fox and a product shot](docs/samples.jpg)
 
@@ -218,9 +219,9 @@ How the fields map onto the open model:
 | `background` | `auto` or `opaque`. The model draws no transparency. |
 | `enable_copyright_detection`, `webhook_url` | Not available: `true` or a URL answers 400. |
 
-The server runs one request at a time. Past `--max-queue` waiting requests it answers 429 with
-`reject_reason: inflight_limit` and `Retry-After`. A mask is applied to the output: the model does not see it yet, so
-a change can stop sharply at its edge.
+The server runs one request at a time, or one per GPU with `IDEOGRAM_MULTI_GPU=parallel`. Past `--max-queue` waiting
+requests it answers 429 with `reject_reason: inflight_limit` and `Retry-After`. A mask is applied to the output: the
+model does not see it yet, so a change can stop sharply at its edge.
 
 ## Options
 

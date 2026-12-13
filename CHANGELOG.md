@@ -17,10 +17,11 @@
   computes a share of the rows and sends the other its quantized keys and values at every layer, packed and through
   pinned RAM (GeForce cards have no peer access). The image is the same as on one GPU, byte for byte; `selftest`
   checks the split attention. The card with the fastest link to RAM leads (it also runs the text encoder and the
-  VAE), rows are shared by multiprocessors, and a card that cannot help stays out with one line in the log: not sm_120,
-  a link under 5 GB/s, under half the lead's multiprocessors, too little free memory, or `balanced` and `minimal`. A
-  request the second card has no room for runs on the lead alone. On two RTX 5060 Ti, the second in a PCIe 4.0 x4
-  slot: 1024×1024 6.9 s instead of 8.5 s, 2048×2048 31.0 s instead of 43.4 s. `IDEOGRAM_MULTI_GPU=parallel`
+  VAE), rows are shared so both cards finish together (fewer for the card on the slower link), and a card that
+  cannot help stays out with one line in the log: not sm_120, a link under 5 GB/s, under half the lead's
+  multiprocessors, too little free memory, or `balanced` and `minimal`. A request the second card has no room for
+  runs on the lead alone. On two RTX 5060 Ti, the second in a PCIe 4.0 x4
+  slot: 1024×1024 6.7 s instead of 8.5 s, 2048×2048 29.9 s instead of 43.4 s. `IDEOGRAM_MULTI_GPU=parallel`
   (`--multi-gpu`) runs one request per GPU instead, for many users at once; `off` uses one. Compose gives the container
   every GPU (`IDEOGRAM_GPU`, default `all`), numbered as `nvidia-smi` numbers them; `--device` names the lead.
 - **Fix: `auto` running out of memory at 2048×2048** after smaller requests in the same process (the request then ran
